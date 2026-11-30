@@ -39,6 +39,7 @@ def load_agents(scene_gt):
         head = unpack_npy(g['eval_head']).reshape(-1).astype(np.float64)
         agents[aid] = {
             'type': int(unpack_npy(g['agent_type'])),
+            'trajectory_type': int(unpack_npy(g['traj_type'])),
             'predicted': int(unpack_npy(g['category'])) == 1,
             'pos': pos, 'valid': valid,
             'head': head,

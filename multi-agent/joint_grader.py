@@ -1,4 +1,4 @@
-"""Score picker output CSVs with joint miss rate and Waymo-style hard mAP.
+"""Score picker output CSVs with joint miss rate and Waymo-style mAP metrics.
 
 Usage:
     python joint_grader.py <picks.csv> <mAP_rectangles.pkl> <gt.pkl> \
@@ -20,17 +20,16 @@ from typing import Callable
 CHECKPOINTS = {"3s": 5, "5s": 9, "8s": 15}
 TYPE_NAMES = {1: "vehicle", 2: "pedestrian", 3: "cyclist"}
 TYPE_PRIORITY = {"vehicle": 2, "pedestrian": 3, "cyclist": 4}
-TRAJECTORY_PRIORITY = {
-    "stationary": 0,
-    "straight": 1,
-    "straight_right": 2,
-    "straight_left": 3,
-    "right_turn": 4,
-    "left_turn": 5,
-    "left_u_turn": 6,
-    "right_u_turn": 7,
+TRAJECTORY_TYPE_NAMES = {
+    1: "stationary",
+    2: "straight",
+    3: "straight_right",
+    4: "straight_left",
+    5: "right_turn",
+    6: "left_u_turn",
+    7: "left_turn",
 }
-TRAJECTORY_BUCKETS = tuple(TRAJECTORY_PRIORITY)
+TRAJECTORY_BUCKETS = tuple(TRAJECTORY_TYPE_NAMES.values())
 
 
 @dataclass(frozen=True)
@@ -109,73 +108,33 @@ def read_picks(path: Path, split: str, ranking: str) -> dict:
     return grouped
 
 
-def _normalize_angle(angle: float) -> float:
-    return (angle + math.pi) % (2 * math.pi) - math.pi
-
-
-def classify_trajectory(agent: dict) -> str | None:
-    """Approximate Waymo's trajectory-shape class from stored 0.5 s GT samples."""
-    import numpy as np
-
-    valid_indices = np.flatnonzero(agent["valid"])
-    current = agent["cur"]
-    if current is None or len(valid_indices) == 0:
-        return None
-
-    last_index = int(valid_indices[-1])
-    start_heading = float(agent["cur_head"])
-    end_heading = float(agent["head"][last_index])
-    start_speed = float(agent["speed"])
-
-    end_position = agent["pos"][last_index]
-    delta = end_position - current
-    cos_heading, sin_heading = math.cos(start_heading), math.sin(start_heading)
-    longitudinal = delta[0] * cos_heading + delta[1] * sin_heading
-    lateral = -delta[0] * sin_heading + delta[1] * cos_heading
-    displacement = float(np.linalg.norm(delta))
-
-    if len(valid_indices) > 1:
-        previous_index = int(valid_indices[-2])
-        elapsed = (last_index - previous_index) * 0.5
-        end_speed = float(
-            np.linalg.norm(agent["pos"][last_index] - agent["pos"][previous_index])
-            / elapsed
-        )
-    else:
-        end_speed = start_speed
-
-    if max(start_speed, end_speed) < 2.0 and displacement < 3.0:
-        return "stationary"
-
-    heading_difference = _normalize_angle(end_heading - start_heading)
-    if abs(heading_difference) < math.pi / 6:
-        if abs(lateral) < 2.5:
-            return "straight"
-        return "straight_right" if lateral < 0 else "straight_left"
-    if lateral < 0:
-        return "right_u_turn" if longitudinal < 0 else "right_turn"
-    return "left_u_turn" if longitudinal < 0 else "left_turn"
-
-
 def pair_bucket(agent_a: dict, agent_b: dict) -> tuple[str, str] | None:
     type_a = TYPE_NAMES.get(agent_a["type"])
     type_b = TYPE_NAMES.get(agent_b["type"])
-    trajectory_a = classify_trajectory(agent_a)
-    trajectory_b = classify_trajectory(agent_b)
-    if None in (type_a, type_b, trajectory_a, trajectory_b):
+    stored_trajectory_type = agent_a["trajectory_type"]
+    if (
+        stored_trajectory_type != 0
+        and stored_trajectory_type not in TRAJECTORY_TYPE_NAMES
+    ):
+        raise ValueError(f"Unknown stored trajectory type: {stored_trajectory_type}")
+    trajectory_type = TRAJECTORY_TYPE_NAMES.get(stored_trajectory_type)
+    if None in (type_a, type_b, trajectory_type):
         return None
     object_type = max((type_a, type_b), key=TYPE_PRIORITY.__getitem__)
-    trajectory_type = max(
-        (trajectory_a, trajectory_b), key=TRAJECTORY_PRIORITY.__getitem__
-    )
     return object_type, trajectory_type
 
 
-def average_precision(samples: list[tuple[float, bool]], total_positives: int) -> float:
-    """VOC-style all-points AP used by Waymo, with false positives first on ties."""
+def _average_precision(
+    samples: list[tuple[float, bool | None]], total_positives: int
+) -> float:
     if total_positives <= 0 or not samples:
         return 0.0
-    ordered = sorted(samples, key=lambda item: (-item[0], item[1]))
+    ordered = sorted(
+        (sample for sample in samples if sample[1] is not None),
+        key=lambda item: (-item[0], item[1]),
+    )
+    if not ordered:
+        return 0.0
     true_positives = 0
     precisions = []
     recalls = []
@@ -195,6 +154,18 @@ def average_precision(samples: list[tuple[float, bool]], total_positives: int) -
     )
 
 
+def average_precision(samples: list[tuple[float, bool]], total_positives: int) -> float:
+    """VOC-style all-points AP, counting duplicate hits as false positives."""
+    return _average_precision(samples, total_positives)
+
+
+def soft_average_precision(
+    samples: list[tuple[float, bool | None]], total_positives: int
+) -> float:
+    """VOC-style all-points AP, ignoring duplicate hits for the same pair."""
+    return _average_precision(samples, total_positives)
+
+
 def score_picks(
     picks_by_pair: dict,
     predictions: dict,
@@ -206,7 +177,7 @@ def score_picks(
 ) -> tuple[dict, dict, int]:
     misses = {name: [0, 0] for name in CHECKPOINTS}
     map_groups = {
-        (object_type, trajectory_type, checkpoint): [[], 0]
+        (object_type, trajectory_type, checkpoint): [[], [], 0]
         for object_type in TYPE_NAMES.values()
         for trajectory_type in TRAJECTORY_BUCKETS
         for checkpoint in CHECKPOINTS
@@ -246,15 +217,26 @@ def score_picks(
                 continue
 
             object_type, trajectory_type = bucket
-            samples, total_positives = map_groups[
+            hard_samples, soft_samples, total_positives = map_groups[
                 (object_type, trajectory_type, checkpoint)
             ]
             already_found_positive = False
-            for pick, is_hit in zip(picks, pick_hits):
+            ranked_hits = sorted(
+                zip(picks, pick_hits), key=lambda item: (-item[0].score, item[0].rank)
+            )
+            for pick, is_hit in ranked_hits:
                 is_true_positive = bool(is_hit and not already_found_positive)
-                samples.append((pick.score, is_true_positive))
+                hard_samples.append((pick.score, is_true_positive))
+                soft_samples.append(
+                    (
+                        pick.score,
+                        None
+                        if is_hit and already_found_positive
+                        else is_true_positive,
+                    )
+                )
                 already_found_positive |= bool(is_hit)
-            map_groups[(object_type, trajectory_type, checkpoint)][1] = (
+            map_groups[(object_type, trajectory_type, checkpoint)][2] = (
                 total_positives + 1
             )
 
@@ -264,43 +246,70 @@ def score_picks(
 def summarize(misses: dict, map_groups: dict, scored_pairs: int) -> None:
     print(f"Scored pairs: {scored_pairs}")
     print("Miss rate counts any of the six selected pairs as a hit.")
-    print("mAP uses global confidence ranking, one TP per pair, and trajectory-shape buckets.")
+    print("mAP uses global confidence ranking and stored trajectory-shape buckets.")
+    print("Soft mAP ignores duplicate correct picks; hard mAP counts them as false positives.")
     print(
-        f"{'horizon':<10}{'pairs used':>12}{'mAP pairs':>12}{'joint miss':>13}"
-        f"{'vehicle mAP':>14}{'pedestrian mAP':>17}{'cyclist mAP':>14}{'type macro mAP':>16}"
+        f"{'horizon':<10} {'pairs used':>12} {'mAP pairs':>12} {'joint miss':>13} "
+        f"{'vehicle mAP':>14} {'pedestrian mAP':>17} {'cyclist mAP':>14} "
+        f"{'type macro mAP':>16} {'vehicle Soft mAP':>17} "
+        f"{'pedestrian Soft mAP':>20} {'cyclist Soft mAP':>17} "
+        f"{'type macro Soft mAP':>19}"
     )
     for checkpoint in CHECKPOINTS:
         miss_count, pair_count = misses[checkpoint]
         map_pair_count = sum(
-            map_groups[(object_type, trajectory_type, checkpoint)][1]
+            map_groups[(object_type, trajectory_type, checkpoint)][2]
             for object_type in TYPE_NAMES.values()
             for trajectory_type in TRAJECTORY_BUCKETS
         )
         per_type = {}
         for object_type in TYPE_NAMES.values():
-            bucket_aps = []
+            hard_bucket_aps = []
+            soft_bucket_aps = []
             for trajectory_type in TRAJECTORY_BUCKETS:
-                samples, positives = map_groups[
+                hard_samples, soft_samples, positives = map_groups[
                     (object_type, trajectory_type, checkpoint)
                 ]
                 if positives:
-                    bucket_aps.append(average_precision(samples, positives))
+                    hard_bucket_aps.append(
+                        average_precision(hard_samples, positives)
+                    )
+                    soft_bucket_aps.append(
+                        soft_average_precision(soft_samples, positives)
+                    )
             per_type[object_type] = (
-                sum(bucket_aps) / len(bucket_aps) if bucket_aps else None
+                sum(hard_bucket_aps) / len(hard_bucket_aps)
+                if hard_bucket_aps else None,
+                sum(soft_bucket_aps) / len(soft_bucket_aps)
+                if soft_bucket_aps else None,
             )
-        available = [value for value in per_type.values() if value is not None]
-        macro_map = sum(available) / len(available) if available else None
+        hard_available = [
+            hard for hard, _ in per_type.values() if hard is not None
+        ]
+        soft_available = [
+            soft for _, soft in per_type.values() if soft is not None
+        ]
+        macro_hard_map = (
+            sum(hard_available) / len(hard_available) if hard_available else None
+        )
+        macro_soft_map = (
+            sum(soft_available) / len(soft_available) if soft_available else None
+        )
 
         def format_metric(value):
             return f"{value:.3f}" if value is not None else "n/a"
 
         print(
-            f"{checkpoint:<10}{pair_count:>12}{map_pair_count:>12}"
-            f"{miss_count / pair_count if pair_count else float('nan'):>13.3f}"
-            f"{format_metric(per_type['vehicle']):>14}"
-            f"{format_metric(per_type['pedestrian']):>17}"
-            f"{format_metric(per_type['cyclist']):>14}"
-            f"{format_metric(macro_map):>16}"
+            f"{checkpoint:<10} {pair_count:>12} {map_pair_count:>12} "
+            f"{miss_count / pair_count if pair_count else float('nan'):>13.3f} "
+            f"{format_metric(per_type['vehicle'][0]):>14} "
+            f"{format_metric(per_type['pedestrian'][0]):>17} "
+            f"{format_metric(per_type['cyclist'][0]):>14} "
+            f"{format_metric(macro_hard_map):>16} "
+            f"{format_metric(per_type['vehicle'][1]):>17} "
+            f"{format_metric(per_type['pedestrian'][1]):>20} "
+            f"{format_metric(per_type['cyclist'][1]):>17} "
+            f"{format_metric(macro_soft_map):>19}"
         )
 
 

@@ -3,7 +3,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from joint_grader import average_precision, read_picks, scenario_split
+from joint_grader import (
+    average_precision,
+    pair_bucket,
+    read_picks,
+    scenario_split,
+    soft_average_precision,
+)
 
 
 class JointGraderTests(unittest.TestCase):
@@ -13,6 +19,32 @@ class JointGraderTests(unittest.TestCase):
 
     def test_average_precision_counts_one_true_positive_per_query(self):
         self.assertAlmostEqual(average_precision([(0.9, True), (0.8, False)], 1), 1.0)
+
+    def test_soft_average_precision_ignores_duplicate_true_positives(self):
+        samples = [
+            (0.9, True),
+            (0.85, None),
+            (0.8, False),
+            (0.7, True),
+        ]
+        self.assertAlmostEqual(soft_average_precision(samples, 2), 5 / 6)
+        self.assertAlmostEqual(
+            average_precision(
+                [(score, is_true_positive is True) for score, is_true_positive in samples],
+                2,
+            ),
+            0.75,
+        )
+
+    def test_pair_bucket_uses_first_agents_stored_trajectory_type(self):
+        agent_a = {"type": 1, "trajectory_type": 2}
+        agent_b = {"type": 3, "trajectory_type": 7}
+        self.assertEqual(pair_bucket(agent_a, agent_b), ("cyclist", "straight"))
+
+    def test_pair_bucket_skips_unknown_first_agent_trajectory_type(self):
+        agent_a = {"type": 1, "trajectory_type": 0}
+        agent_b = {"type": 1, "trajectory_type": 2}
+        self.assertIsNone(pair_bucket(agent_a, agent_b))
 
     def test_split_is_deterministic_and_valid(self):
         first = scenario_split("scenario-123")
