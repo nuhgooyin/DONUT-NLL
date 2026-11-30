@@ -3,22 +3,34 @@
 Usage:
     python train_picker.py <pair_features.csv.gz> <out_folder> [options]
 
-    python train_picker.py pair_features.csv.gz results                     # LR + GBT, label = hit at 8 s
+    python train_picker.py pair_features.csv.gz results                     # LR + GBT + rank, label = hit at 8 s
     python train_picker.py pair_features.csv.gz results --drop distance     # ablation
     python train_picker.py pair_features.csv.gz results --label 3           # train for 3 s instead
 
 Options:
-    --models lr gbt     which models to train (default: both)
+    --models lr gbt rank    which models to train (default: all three)
     --drop GROUP ...    leave out feature groups: confidence, distance, ahead, agents
     --label 3|5|8       which time's hit to learn (default 8)
-    --cs 0.01 0.1 1     values of C to try for logistic regression
+    --cs 0.01 0.1 1     values of C to try for logistic regression (used by lr and rank)
+
+Models:
+    lr      logistic regression on single candidates ("is this candidate correct?")
+    gbt     boosted trees on single candidates
+    rank    pairwise ranking: logistic regression trained on (correct, wrong) candidates of the same pair,
+            so it only learns how to order the 36 candidates within a pair. Its score is squashed to 0-1,
+            but it isn't a calibrated probability.
+
+On top of the columns from build_pair_features.py, this script adds features that compare each candidate
+with the other 35 of its pair: log confidences (log_conf_a/b, log_product), the candidate's rank by product
+(product_rank), each guess's confidence as a share of that agent's top confidence (share_a/b), and the
+distance compared with the pair's closest candidate (d_rel3/5/8, d_rank3/5/8).
 
 Here are the steps that are taken:
 
     1. Train on the tune half only (just the rows where the label time can be scored).
     2. Choose settings with 5-fold cross-validation inside the tune half, grouped by pair. This makes it so that
        all the rows of a pair are in the same fold. The score used is the miss rate of the top 6 at the label
-       time.
+       time. The standard rule's miss rate on the same folds is printed next to it for comparison.
     3. Retrain on the entire tune half. Then, predict a probability for each candidate in the report half. Based
        on this, keep the 6 highest for each pair and write them in the standard picks format: (scenario_id, agent_a,
        agent_b, rank, guess_a, guess_b, score). At this point, we can run joint_grader.py --split report to evaluate
@@ -44,12 +56,15 @@ from sklearn.preprocessing import StandardScaler
 
 TIMES = ['3', '5', '8']
 FEATURE_GROUPS = {
-    'confidence': ['conf_a', 'conf_b', 'product', 'rank_a', 'rank_b'],
-    'distance': ['d3', 'd5', 'd8', 'd_min', 'close'],
+    'confidence': ['conf_a', 'conf_b', 'product', 'rank_a', 'rank_b',
+                   'log_conf_a', 'log_conf_b', 'log_product', 'product_rank', 'share_a', 'share_b'],
+    'distance': ['d3', 'd5', 'd8', 'd_min', 'close',
+                 'd_rel3', 'd_rel5', 'd_rel8', 'd_rank3', 'd_rank5', 'd_rank8'],
     'ahead': ['ahead3', 'side3', 'ahead5', 'side5', 'ahead8', 'side8'],
     'agents': ['ped_a', 'cyc_a', 'ped_b', 'cyc_b', 'speed_a', 'speed_b', 'cur_dist', 'head_diff'],
 }
 SEED = 0
+PAIRS_PER_COMPARISON = 30   # ranking model: (correct, wrong) comparisons sampled per Waymo pair
 
 
 def load(path):
@@ -59,15 +74,71 @@ def load(path):
     for who in ('a', 'b'):
         df[f'ped_{who}'] = (df[f'type_{who}'] == 2).astype(int)
         df[f'cyc_{who}'] = (df[f'type_{who}'] == 3).astype(int)
+    add_within_pair_features(df)
     return df
 
 
-def make_model(kind, c=1.0):
-    if kind == 'lr':
-        # fill any empty values, put features on the same scale, then logistic regression
-        return make_pipeline(SimpleImputer(strategy='median'), StandardScaler(),
-                             LogisticRegression(C=c, max_iter=2000))
-    return HistGradientBoostingClassifier(random_state=SEED)  # handles empty values itself
+def add_within_pair_features(df):
+    """Features that compare a candidate with the other 35 candidates of the same pair."""
+    g = df.groupby('pair')
+    df['log_conf_a'] = np.log(df['conf_a'] + 1e-6)
+    df['log_conf_b'] = np.log(df['conf_b'] + 1e-6)
+    df['log_product'] = df['log_conf_a'] + df['log_conf_b']                  # the standard rule's score, on a log scale
+    df['product_rank'] = g['product'].rank(ascending=False, method='first') - 1  # 0 = the standard rule's first pick
+    df['share_a'] = df['conf_a'] / g['conf_a'].transform('max').clip(lower=1e-6)  # 1 = this agent's most confident guess
+    df['share_b'] = df['conf_b'] / g['conf_b'].transform('max').clip(lower=1e-6)
+    for t in TIMES:
+        df[f'd_rel{t}'] = df[f'd{t}'] - g[f'd{t}'].transform('min')            # metres more than the pair's closest candidate
+        df[f'd_rank{t}'] = g[f'd{t}'].rank(method='first') - 1                 # 0 = closest candidate of the pair
+
+
+class Scorer:
+    """Wraps the three model kinds behind one fit / score interface."""
+
+    def __init__(self, kind, c=1.0):
+        self.kind, self.c = kind, c
+
+    def fit(self, x, y, pairs):
+        if self.kind == 'lr':
+            self.model = make_pipeline(SimpleImputer(strategy='median'), StandardScaler(),
+                                       LogisticRegression(C=self.c, max_iter=2000)).fit(x, y)
+        elif self.kind == 'gbt':
+            self.model = HistGradientBoostingClassifier(random_state=SEED).fit(x, y)
+        else:
+            self._fit_ranker(x, y, pairs)
+        return self
+
+    def _fit_ranker(self, x, y, pairs):
+        """Pairwise ranking: learn w so that w . (correct - wrong) > 0 for candidates of the SAME pair.
+
+        Anything that is the same for all 36 candidates of a pair cancels out, so the model
+        can only learn how to order candidates within a pair, which is exactly what picking needs.
+        """
+        self.prep = make_pipeline(SimpleImputer(strategy='median'), StandardScaler()).fit(x)
+        z = self.prep.transform(x)
+        y, pairs = np.asarray(y), np.asarray(pairs)
+        rng = np.random.default_rng(SEED)
+        order = np.argsort(pairs, kind='stable')
+        starts = np.flatnonzero(np.r_[True, pairs[order][1:] != pairs[order][:-1]])
+        diffs = []
+        for rows in np.split(order, starts[1:]):
+            pos, neg = rows[y[rows] == 1], rows[y[rows] == 0]
+            if len(pos) == 0 or len(neg) == 0:
+                continue
+            k = min(PAIRS_PER_COMPARISON, len(pos) * len(neg))
+            diffs.append(z[rng.choice(pos, k)] - z[rng.choice(neg, k)])
+        d = np.vstack(diffs)
+        self.model = LogisticRegression(C=self.c, max_iter=2000, fit_intercept=False).fit(
+            np.vstack([d, -d]), np.r_[np.ones(len(d)), np.zeros(len(d))])
+
+    def score(self, x):
+        if self.kind == 'rank':
+            return 1 / (1 + np.exp(-self.prep.transform(x) @ self.model.coef_[0]))
+        return self.model.predict_proba(x)[:, 1]
+
+    def weights(self, features):
+        coef = self.model[-1].coef_[0] if self.kind == 'lr' else self.model.coef_[0]
+        return pd.Series(coef, index=features).sort_values(key=abs, ascending=False)
 
 
 def top6_index(part, score):
@@ -90,15 +161,16 @@ def oracle_miss(part, t):
 
 
 def cross_validate(tune, features, label, kind, c):
-    """Mean miss rate of the top 6 at the label time over 5 folds (grouped by pair)."""
-    scores = []
+    """Mean miss rate of the top 6 at the label time over 5 folds (grouped by pair),
+    for the model and, on the same folds, for the standard rule."""
+    model_scores, rule_scores = [], []
     for fit_idx, val_idx in GroupKFold(n_splits=5).split(tune, groups=tune['pair']):
         fit, val = tune.iloc[fit_idx], tune.iloc[val_idx]
         fit = fit[fit[f'valid{label}'] == 1]
-        model = make_model(kind, c).fit(fit[features], fit[f'hit{label}'])
-        prob = model.predict_proba(val[features])[:, 1]
-        scores.append(miss_rate(val, top6_index(val, prob), label))
-    return float(np.mean(scores))
+        scorer = Scorer(kind, c).fit(fit[features], fit[f'hit{label}'], fit['pair'])
+        model_scores.append(miss_rate(val, top6_index(val, scorer.score(val[features])), label))
+        rule_scores.append(miss_rate(val, top6_index(val, val['product'].to_numpy()), label))
+    return float(np.mean(model_scores)), float(np.mean(rule_scores))
 
 
 def write_picks(report, prob, path):
@@ -115,7 +187,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('features')
     ap.add_argument('out_folder')
-    ap.add_argument('--models', nargs='+', default=['lr', 'gbt'], choices=['lr', 'gbt'])
+    ap.add_argument('--models', nargs='+', default=['lr', 'gbt', 'rank'], choices=['lr', 'gbt', 'rank'])
     ap.add_argument('--drop', nargs='*', default=[], choices=sorted(FEATURE_GROUPS))
     ap.add_argument('--label', default='8', choices=TIMES)
     ap.add_argument('--cs', nargs='+', type=float, default=[0.01, 0.1, 1.0])
@@ -141,27 +213,25 @@ def main():
     picked = {'standard rule': top6_index(report, report['product'].to_numpy())}
     for kind in args.models:
         say(f'\n[{kind}] choosing settings with 5-fold cross-validation on the tune half...')
-        if kind == 'lr':
-            cv = {c: cross_validate(tune, features, args.label, 'lr', c) for c in args.cs}
-            for c, m in cv.items():
-                say(f'  C = {c:<6g} cross-validated {args.label} s miss rate = {m:.4f}')
-            best_c = min(cv, key=cv.get)
+        if kind in ('lr', 'rank'):
+            cv = {c: cross_validate(tune, features, args.label, kind, c) for c in args.cs}
+            for c, (m, r) in cv.items():
+                say(f'  C = {c:<6g} cross-validated {args.label} s miss rate = {m:.4f}   (standard rule on the same folds: {r:.4f})')
+            best_c = min(cv, key=lambda c: cv[c][0])
             say(f'  chosen C = {best_c:g}')
         else:
             best_c = 1.0
-            say(f'  default settings: cross-validated {args.label} s miss rate = '
-                f'{cross_validate(tune, features, args.label, "gbt", best_c):.4f}')
+            m, r = cross_validate(tune, features, args.label, kind, best_c)
+            say(f'  default settings: cross-validated {args.label} s miss rate = {m:.4f}   (standard rule on the same folds: {r:.4f})')
 
-        model = make_model(kind, best_c).fit(train[features], train[f'hit{args.label}'])
-        prob = model.predict_proba(report[features])[:, 1]
+        scorer = Scorer(kind, best_c).fit(train[features], train[f'hit{args.label}'], train['pair'])
+        prob = scorer.score(report[features])
         path = os.path.join(args.out_folder, f'picks_{kind}_{tag}.csv')
         picked[kind] = write_picks(report, prob, path)
         say(f'  wrote {path}')
-
-        if kind == 'lr':  # which features push the probability up or down (scaled units)
-            coef = pd.Series(model[-1].coef_[0], index=features).sort_values(key=abs, ascending=False)
-            say('  biggest logistic-regression weights: '
-                + ', '.join(f'{k} {v:+.2f}' for k, v in coef.head(8).items()))
+        if kind in ('lr', 'rank'):  # which features push the score up or down (scaled units)
+            say(f'  biggest {kind} weights: '
+                + ', '.join(f'{k} {v:+.2f}' for k, v in scorer.weights(features).head(8).items()))
 
     # ---- quick check on the report half, straight from the labels ----
     say(f'\nReport-half joint miss rate (lower is better):')
