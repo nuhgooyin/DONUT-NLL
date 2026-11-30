@@ -6,6 +6,10 @@ Usage:
     e.g. python build_pair_features.py samples/tune/full_default/merged/mAP_rectangles.pkl \
              samples/gt_val.pkl pair_states.csv pair_features.csv.gz
 
+    To also build the samemode features (see below), add naive.pkl as a fifth argument. It holds
+    DONUT-NLL's own modes (6 by default) and sits in the same folder as mAP_rectangles.pkl:
+        python build_pair_features.py <mAP_rectangles.pkl> <gt_val.pkl> <pair_states.csv> <out.csv.gz> <naive.pkl>
+
 Recall that for each Waymo pair (made up of two agents that we can call A and B), there are 36 possible pairwise
 guesses (6 guesses per agent). Each of these pairwise guesses has a row in the table we build, with the following
 information:
@@ -33,6 +37,20 @@ information:
                   heading (negative = behind / right). vratio_a3 and vratio_a8 = the average speed the guess
                   implies (distance from A's current position divided by the time) divided by A's current
                   speed (at least 0.5 m/s), capped at 20. The same for B: fwd_b3/5/8, lat_b3/5/8, vratio_b3/8.
+
+    - samemode    (only when naive.pkl is given) links each guess to DONUT-NLL's own modes. Inside
+                  DONUT-NLL, agents only attend to each other within the same mode number, so mode k
+                  of A and mode k of B were made together, as one shared version of the future.
+                  At each time t (3/5/8 s):
+                  near_a{t}, near_b{t} = metres from the guess to that agent's nearest mode.
+                  modepi_a{t}, modepi_b{t} = probability of that nearest mode.
+                  same{t} = 1 if A's and B's guesses are nearest to the same mode number; otherwise 0.
+                  same_extra{t} = extra metres needed if both guesses must be explained by ONE shared
+                  mode number (0 when same{t} = 1).
+                  same_prob{t} = chance that both guesses came from the same mode number, where each
+                  guess is softly assigned to the modes by mode probability and distance (on the scale
+                  of Waymo's along-track miss-box size: 2 / 3.6 / 6 m).
+                  The features are empty when an agent has no modes in naive.pkl.
 
   Labels          (only for training and checking)
     - hit3/5/8    1 if BOTH of the candidate's guesses are inside their own miss box at that time; 0 otherwise
@@ -66,6 +84,9 @@ CLOSE_M = 2.0                        # guesses closer than this look like a coll
 CAP_M = 100.0                        # distances beyond this are capped (far apart = no interaction;
                                      # also guards against empty guesses stored at (0, 0))
 
+SIGMA_M = {'3': 2.0, '5': 3.6, '8': 6.0}   # same_prob: how far a guess can sit from a mode and still
+                                           # belong to it (Waymo's along-track miss-box size at each time)
+
 ID_COLS = ['scenario_id', 'agent_a', 'agent_b', 'guess_a', 'guess_b', 'pair_type', 'half']
 FEATURE_COLS = (['conf_a', 'conf_b', 'product', 'rank_a', 'rank_b']
                 + [f'd{t}' for t in TIMES] + ['d_min', 'close']
@@ -73,6 +94,8 @@ FEATURE_COLS = (['conf_a', 'conf_b', 'product', 'rank_a', 'rank_b']
                 + ['type_a', 'type_b', 'speed_a', 'speed_b', 'cur_dist', 'head_diff']
                 + [f'{k}_{w}{t}' for w in ('a', 'b') for k in ('fwd', 'lat') for t in TIMES]
                 + [f'vratio_{w}{t}' for w in ('a', 'b') for t in ('3', '8')])
+SAMEMODE_COLS = [f'{k}{t}' for t in TIMES
+                 for k in ('near_a', 'near_b', 'modepi_a', 'modepi_b', 'same', 'same_extra', 'same_prob')]
 LABEL_COLS = [f'{k}{t}' for t in TIMES for k in ('hit', 'valid')]
 
 
@@ -133,11 +156,56 @@ def own_motion(p, state, who):
     return out
 
 
-def candidate_features(pa, pia, pb, pib, state, type_a, type_b):
+def softmax_rows(z):
+    z = z - z.max(axis=1, keepdims=True)
+    e = np.exp(z)
+    return e / e.sum(axis=1, keepdims=True)
+
+
+def mode_links(pa, pb, modes):
+    """samemode features for all 36 candidates, as a 6 x 6 list of dicts (out[i][j]).
+
+    modes = (qa, qia, qb, qib): A's and B's DONUT-NLL modes from naive.pkl (positions
+    [K, 16, 2] and probabilities [K]), or None when they're missing (then every value is empty).
+    Like the other features, this uses predictions only, never the answer key.
+    """
+    out = [[{} for _ in range(6)] for _ in range(6)]
+    if modes is None:
+        for i in range(6):
+            for j in range(6):
+                out[i][j] = {c: float('nan') for c in SAMEMODE_COLS}
+        return out
+    qa, qia, qb, qib = modes
+    for name, t in TIMES.items():
+        da = np.linalg.norm(pa[:, None, t] - qa[None, :, t], axis=-1)   # [6 guesses, K modes], metres
+        db = np.linalg.norm(pb[:, None, t] - qb[None, :, t], axis=-1)
+        ka, kb = da.argmin(axis=1), db.argmin(axis=1)                  # nearest mode number of each guess
+        # soft assignment: chance that each guess came from each mode (mode probability x closeness)
+        s2 = 2 * SIGMA_M[name] ** 2
+        ra = softmax_rows(np.log(qia + 1e-12)[None, :] - da ** 2 / s2)
+        rb = softmax_rows(np.log(qib + 1e-12)[None, :] - db ** 2 / s2)
+        same_prob = ra @ rb.T                                            # [6, 6]
+        extra = ((da[:, None, :] + db[None, :, :]).min(axis=-1)
+                 - da.min(axis=1)[:, None] - db.min(axis=1)[None, :])    # [6, 6], >= 0
+        for i in range(6):
+            for j in range(6):
+                f = out[i][j]
+                f[f'near_a{name}'] = min(float(da[i, ka[i]]), CAP_M)
+                f[f'near_b{name}'] = min(float(db[j, kb[j]]), CAP_M)
+                f[f'modepi_a{name}'] = float(qia[ka[i]])
+                f[f'modepi_b{name}'] = float(qib[kb[j]])
+                f[f'same{name}'] = int(ka[i] == kb[j])
+                f[f'same_extra{name}'] = min(max(float(extra[i, j]), 0.0), CAP_M)
+                f[f'same_prob{name}'] = float(same_prob[i, j])
+    return out
+
+
+def candidate_features(pa, pia, pb, pib, state, type_a, type_b, modes=None):
     """Features for all 36 candidates, in order (i, j) = (0,0), (0,1), ..., (5,5).
 
     Uses ONLY the predictions (pa, pia, pb, pib), the current state from
     pair_states.csv and the agent types. Never the answer key.
+    modes: DONUT-NLL's own modes for A and B (see mode_links); False = don't add samemode columns.
     """
     rank_a = np.argsort(np.argsort(-pia))  # 0 = most confident guess
     rank_b = np.argsort(np.argsort(-pib))
@@ -157,6 +225,7 @@ def candidate_features(pa, pia, pb, pib, state, type_a, type_b):
         agents = {'speed_a': nan, 'speed_b': nan, 'cur_dist': nan, 'head_diff': nan}
 
     motion_a, motion_b = own_motion(pa, state, 'a'), own_motion(pb, state, 'b')
+    links = None if modes is False else mode_links(pa, pb, modes)
     rows = []
     for i in range(6):
         for j in range(6):
@@ -177,6 +246,8 @@ def candidate_features(pa, pia, pb, pib, state, type_a, type_b):
             f.update(agents)
             f.update(motion_a[i])
             f.update(motion_b[j])
+            if links is not None:
+                f.update(links[i][j])
             rows.append(f)
     return rows
 
@@ -200,20 +271,24 @@ def fmt(x):
     return x
 
 
-def main(pred_path, gt_path, states_path, out_path):
+def main(pred_path, gt_path, states_path, out_path, naive_path=None):
     pred, gt = load_data(pred_path), load_data(gt_path)
     states = read_states(states_path)
+    naive = load_data(naive_path) if naive_path else None
+    feature_cols = FEATURE_COLS + (SAMEMODE_COLS if naive is not None else [])
 
     # sanity-check counters
     used = defaultdict(int)       # pairs scoreable at each time
     kept_product = defaultdict(int)
     best_of_36 = defaultdict(int)
     n_pairs, n_rows, no_state, halves = 0, 0, 0, defaultdict(int)
+    no_modes = 0
+    same_check = defaultdict(int)  # tune half only: (time, same?, hit?) -> candidates
 
     opener = gzip.open if out_path.endswith('.gz') else open
     with opener(out_path, 'wt', newline='') as f:
         w = csv.writer(f)
-        w.writerow(ID_COLS + FEATURE_COLS + LABEL_COLS)
+        w.writerow(ID_COLS + feature_cols + LABEL_COLS)
         for (sid, a_id, b_id) in sorted(states):
             if sid not in pred or sid not in gt:
                 continue
@@ -230,7 +305,18 @@ def main(pred_path, gt_path, states_path, out_path):
             if state is None or state['a_valid'] == 0 or state['b_valid'] == 0:
                 no_state += 1
 
-            feats = candidate_features(pa, pia, pb, pib, state, a['type'], b['type'])
+            modes = False   # False = no naive.pkl given, so no samemode columns at all
+            if naive is not None:
+                scene = naive.get(sid, {})
+                modes = None    # None = columns exist but stay empty for this pair
+                if a_id in scene and b_id in scene:
+                    qa, qia = load_pred(scene[a_id])
+                    qb, qib = load_pred(scene[b_id])
+                    modes = (qa, qia, qb, qib)
+                else:
+                    no_modes += 1
+
+            feats = candidate_features(pa, pia, pb, pib, state, a['type'], b['type'], modes)
             labels = candidate_labels(pa, pb, a, b)
             half = half_of(sid)
             ptype = pair_type(a['type'], b['type'])
@@ -241,8 +327,10 @@ def main(pred_path, gt_path, states_path, out_path):
                 for name, (valid, both) in labels.items():
                     lab[f'hit{name}'] = int(both[i, j])
                     lab[f'valid{name}'] = int(valid)
+                    if modes and half == 'tune' and valid:
+                        same_check[(name, f_[f'same{name}'], int(both[i, j]))] += 1
                 w.writerow([sid, a_id, b_id, i, j, ptype, half]
-                           + [fmt(f_[c]) for c in FEATURE_COLS]
+                           + [fmt(f_[c]) for c in feature_cols]
                            + [lab[c] for c in LABEL_COLS])
             n_rows += len(feats)
             n_pairs += 1
@@ -266,10 +354,22 @@ def main(pred_path, gt_path, states_path, out_path):
     for name in TIMES:
         n = max(used[name], 1)
         print(f'{name + " s":<6}{used[name]:>11}{kept_product[name] / n:>20.1%}{best_of_36[name] / n:>12.1%}')
+    if naive is not None:
+        print(f'\nsamemode: pairs where an agent has no modes in naive.pkl (left empty): {no_modes}')
+        print('Quick look (tune half only): how often a candidate is a hit when both guesses are nearest')
+        print('the same mode number vs. when they are not. A clear difference means the new features carry signal.')
+        print(f'{"time":<6}{"same: share of candidates":>27}{"hit rate":>10}{"not same: hit rate":>20}')
+        for name in TIMES:
+            s1 = same_check[(name, 1, 1)] + same_check[(name, 1, 0)]
+            s0 = same_check[(name, 0, 1)] + same_check[(name, 0, 0)]
+            if s1 + s0 == 0:
+                continue
+            print(f'{name + " s":<6}{s1 / (s1 + s0):>27.1%}{same_check[(name, 1, 1)] / max(s1, 1):>10.1%}'
+                  f'{same_check[(name, 0, 1)] / max(s0, 1):>20.1%}')
     print(f'\nSaved to {out_path}')
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 5:
+    if len(sys.argv) not in (5, 6):
         raise SystemExit(__doc__)
     main(*sys.argv[1:])

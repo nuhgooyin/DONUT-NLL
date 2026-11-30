@@ -9,7 +9,7 @@ Usage:
 
 Options:
     --models lr gbt rank lgbm    which models to train (default: lr, gbt, rank, plus lgbm if LightGBM is installed)
-    --drop GROUP ...    leave out feature groups: confidence, distance, ahead, agents, motion
+    --drop GROUP ...    leave out feature groups: confidence, distance, ahead, agents, motion, samemode
     --label 3|5|8       which time's hit to learn (default 8)
     --cs 0.01 0.1 1     values of C to try for logistic regression (used by lr and rank)
     --tune              lgbm tries the settings in LGBM_GRID (tree size, number of trees, learning rate)
@@ -34,6 +34,9 @@ On top of the columns from build_pair_features.py, this script adds features tha
 with the other 35 of its pair: log confidences (log_conf_a/b, log_product), the candidate's rank by product
 (product_rank), each guess's confidence as a share of that agent's top confidence (share_a/b), and the
 distance compared with the pair's closest candidate (d_rel3/5/8, d_rank3/5/8).
+
+The samemode group is only used if the table was built with naive.pkl (see build_pair_features.py). With an
+older table, those columns are missing, so they're skipped with a note and the results match the older runs.
 
 Here are the steps that are taken:
 
@@ -80,6 +83,8 @@ FEATURE_GROUPS = {
     'agents': ['ped_a', 'cyc_a', 'ped_b', 'cyc_b', 'speed_a', 'speed_b', 'cur_dist', 'head_diff'],
     'motion': [f'{k}_{w}{t}' for w in ('a', 'b') for k in ('fwd', 'lat') for t in TIMES]
               + [f'vratio_{w}{t}' for w in ('a', 'b') for t in ('3', '8')],
+    'samemode': [f'{k}{t}' for t in TIMES
+                 for k in ('near_a', 'near_b', 'modepi_a', 'modepi_b', 'same', 'same_extra', 'same_prob')],
 }
 SEED = 0
 PAIRS_PER_COMPARISON = 30   # ranking model: (correct, wrong) comparisons sampled per Waymo pair
@@ -274,10 +279,10 @@ def main():
 
     df = load(args.features)
     missing = [c for c in features if c not in df.columns]
-    if missing:  # e.g. a table built before the motion features existed
+    if missing:  # e.g. a table built before the motion features existed, or without naive.pkl
         features = [c for c in features if c in df.columns]
         say(f'Note: {len(missing)} feature columns are not in this table and were skipped '
-            f'(rebuild it with the current build_pair_features.py to use them)')
+            f'(rebuild it with the current build_pair_features.py to use them; samemode also needs naive.pkl)')
     tune, report = df[df['half'] == 'tune'], df[df['half'] == 'report']
     train = tune[tune[f'valid{args.label}'] == 1]
     say(f'Run: {tag}   features used: {len(features)}')
@@ -309,6 +314,8 @@ def main():
             say(f'  chosen: model alone [{describe(kind, c_model)}]; {kind}+rule [{describe(kind, c_blend)}], beta = {beta:g}')
         else:
             say(f'  chosen: {kind}+rule beta = {beta:g}')
+        say(f'  cross-validated {args.label} s miss rate of the chosen {kind}+rule: {cv[i_blend][2][beta]:.4f}'
+            f'   (standard rule: {cv[i_blend][1]:.4f})')
         if beta == 0:
             say('   (beta = 0 means the standard rule itself)')
 
