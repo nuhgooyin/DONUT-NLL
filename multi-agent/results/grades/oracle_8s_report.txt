@@ -1,0 +1,11 @@
+Picker: oracle_8s
+CSV: /scratch/nuhgoyin/multiagent-runs/oracle_8s.csv
+Split: report (odd MD5 hash of scenario ID)
+Reported horizon: 8s
+
+Scored pairs: 7259
+Miss rate counts any of the six selected pairs as a hit.
+mAP uses global confidence ranking and stored trajectory-shape buckets.
+Soft mAP ignores duplicate correct picks; hard mAP counts them as false positives.
+horizon      pairs used    mAP pairs    joint miss    vehicle mAP    pedestrian mAP    cyclist mAP   type macro mAP  vehicle Soft mAP  pedestrian Soft mAP  cyclist Soft mAP type macro Soft mAP
+8s                 6920         6920         0.191          0.815             0.632          0.602            0.683             0.815                0.632             0.602               0.683
