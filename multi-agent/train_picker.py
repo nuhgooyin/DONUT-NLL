@@ -3,12 +3,12 @@
 Usage:
     python train_picker.py <pair_features.csv.gz> <out_folder> [options]
 
-    python train_picker.py pair_features.csv.gz results                     # LR + GBT + rank, label = hit at 8 s
+    python train_picker.py pair_features.csv.gz results                     # LR + GBT + rank (+ lgbm), label = hit at 8 s
     python train_picker.py pair_features.csv.gz results --drop distance     # ablation
     python train_picker.py pair_features.csv.gz results --label 3           # train for 3 s instead
 
 Options:
-    --models lr gbt rank    which models to train (default: all three)
+    --models lr gbt rank lgbm    which models to train (default: lr, gbt, rank, plus lgbm if LightGBM is installed)
     --drop GROUP ...    leave out feature groups: confidence, distance, ahead, agents
     --label 3|5|8       which time's hit to learn (default 8)
     --cs 0.01 0.1 1     values of C to try for logistic regression (used by lr and rank)
@@ -19,6 +19,12 @@ Models:
     rank    pairwise ranking: logistic regression trained on (correct, wrong) candidates of the same pair,
             so it only learns how to order the 36 candidates within a pair. Its score is squashed to 0-1,
             but it isn't a calibrated probability.
+    lgbm    LightGBM LambdaRank (only if LightGBM is installed): boosted trees trained to put correct
+            candidates near the top of each pair's list, which is what the top 6 needs
+
+Each model is also tried as "<model>+rule": the standard rule's score (log of the product) plus beta times
+the model's score, with beta chosen by cross-validation. beta = 0 gives back exactly the standard rule, so
+this version can only move away from the rule where that helped on the tune half.
 
 On top of the columns from build_pair_features.py, this script adds features that compare each candidate
 with the other 35 of its pair: log confidences (log_conf_a/b, log_product), the candidate's rank by product
@@ -30,7 +36,8 @@ Here are the steps that are taken:
     1. Train on the tune half only (just the rows where the label time can be scored).
     2. Choose settings with 5-fold cross-validation inside the tune half, grouped by pair. This makes it so that
        all the rows of a pair are in the same fold. The score used is the miss rate of the top 6 at the label
-       time. The standard rule's miss rate on the same folds is printed next to it for comparison.
+       time. The standard rule's miss rate on the same folds is printed next to it for comparison. For the
+       "+rule" versions, beta is chosen the same way.
     3. Retrain on the entire tune half. Then, predict a probability for each candidate in the report half. Based
        on this, keep the 6 highest for each pair and write them in the standard picks format: (scenario_id, agent_a,
        agent_b, rank, guess_a, guess_b, score). At this point, we can run joint_grader.py --split report to evaluate
@@ -54,6 +61,11 @@ from sklearn.model_selection import GroupKFold
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
+try:
+    from lightgbm import LGBMRanker
+except ImportError:
+    LGBMRanker = None
+
 TIMES = ['3', '5', '8']
 FEATURE_GROUPS = {
     'confidence': ['conf_a', 'conf_b', 'product', 'rank_a', 'rank_b',
@@ -65,6 +77,7 @@ FEATURE_GROUPS = {
 }
 SEED = 0
 PAIRS_PER_COMPARISON = 30   # ranking model: (correct, wrong) comparisons sampled per Waymo pair
+BETAS = [0.0, 0.03, 0.1, 0.3, 1.0, 3.0]   # weight of the model's score in the "+rule" versions
 
 
 def load(path):
@@ -92,18 +105,31 @@ def add_within_pair_features(df):
         df[f'd_rank{t}'] = g[f'd{t}'].rank(method='first') - 1                 # 0 = closest candidate of the pair
 
 
+def runs(pairs):
+    """Sizes of consecutive runs of the same pair id (LightGBM's 'group' argument)."""
+    change = np.flatnonzero(np.r_[True, pairs[1:] != pairs[:-1], True])
+    return np.diff(change)
+
+
 class Scorer:
-    """Wraps the three model kinds behind one fit / score interface."""
+    """Wraps the model kinds behind one fit / margin interface (margin: higher = better candidate)."""
 
     def __init__(self, kind, c=1.0):
         self.kind, self.c = kind, c
 
     def fit(self, x, y, pairs):
+        y, pairs = np.asarray(y), np.asarray(pairs)
         if self.kind == 'lr':
             self.model = make_pipeline(SimpleImputer(strategy='median'), StandardScaler(),
                                        LogisticRegression(C=self.c, max_iter=2000)).fit(x, y)
         elif self.kind == 'gbt':
             self.model = HistGradientBoostingClassifier(random_state=SEED).fit(x, y)
+        elif self.kind == 'lgbm':
+            order = np.argsort(pairs, kind='stable')
+            self.model = LGBMRanker(objective='lambdarank', n_estimators=300, learning_rate=0.05,
+                                    num_leaves=31, min_child_samples=50, lambdarank_truncation_level=12,
+                                    random_state=SEED, verbose=-1)
+            self.model.fit(x.iloc[order], y[order], group=runs(pairs[order]))
         else:
             self._fit_ranker(x, y, pairs)
         return self
@@ -116,7 +142,6 @@ class Scorer:
         """
         self.prep = make_pipeline(SimpleImputer(strategy='median'), StandardScaler()).fit(x)
         z = self.prep.transform(x)
-        y, pairs = np.asarray(y), np.asarray(pairs)
         rng = np.random.default_rng(SEED)
         order = np.argsort(pairs, kind='stable')
         starts = np.flatnonzero(np.r_[True, pairs[order][1:] != pairs[order][:-1]])
@@ -131,14 +156,25 @@ class Scorer:
         self.model = LogisticRegression(C=self.c, max_iter=2000, fit_intercept=False).fit(
             np.vstack([d, -d]), np.r_[np.ones(len(d)), np.zeros(len(d))])
 
-    def score(self, x):
+    def margin(self, x):
         if self.kind == 'rank':
-            return 1 / (1 + np.exp(-self.prep.transform(x) @ self.model.coef_[0]))
-        return self.model.predict_proba(x)[:, 1]
+            return self.prep.transform(x) @ self.model.coef_[0]
+        if self.kind == 'lgbm':
+            return self.model.predict(x)
+        return self.model.decision_function(x)
 
     def weights(self, features):
         coef = self.model[-1].coef_[0] if self.kind == 'lr' else self.model.coef_[0]
         return pd.Series(coef, index=features).sort_values(key=abs, ascending=False)
+
+
+def rule_score(part):
+    """The standard rule's score on a log scale: same order as the product (the tiny constant only keeps log(0) finite)."""
+    return np.log(part['product'].to_numpy() + 1e-300)
+
+
+def sigmoid(v):
+    return 1 / (1 + np.exp(-np.clip(v, -50, 50)))
 
 
 def top6_index(part, score):
@@ -161,22 +197,26 @@ def oracle_miss(part, t):
 
 
 def cross_validate(tune, features, label, kind, c):
-    """Mean miss rate of the top 6 at the label time over 5 folds (grouped by pair),
-    for the model and, on the same folds, for the standard rule."""
-    model_scores, rule_scores = [], []
+    """5-fold cross-validation inside the tune half, grouped by pair. Returns the mean miss rate of
+    the top 6 at the label time for: the model alone, the standard rule (same folds), and
+    rule + beta * model for every beta in BETAS."""
+    model_s, rule_s, blend_s = [], [], {b: [] for b in BETAS}
     for fit_idx, val_idx in GroupKFold(n_splits=5).split(tune, groups=tune['pair']):
         fit, val = tune.iloc[fit_idx], tune.iloc[val_idx]
         fit = fit[fit[f'valid{label}'] == 1]
-        scorer = Scorer(kind, c).fit(fit[features], fit[f'hit{label}'], fit['pair'])
-        model_scores.append(miss_rate(val, top6_index(val, scorer.score(val[features])), label))
-        rule_scores.append(miss_rate(val, top6_index(val, val['product'].to_numpy()), label))
-    return float(np.mean(model_scores)), float(np.mean(rule_scores))
+        m = Scorer(kind, c).fit(fit[features], fit[f'hit{label}'], fit['pair']).margin(val[features])
+        rule = rule_score(val)
+        model_s.append(miss_rate(val, top6_index(val, m), label))
+        rule_s.append(miss_rate(val, top6_index(val, val['product'].to_numpy()), label))
+        for b in BETAS:
+            blend_s[b].append(miss_rate(val, top6_index(val, rule + b * m), label))
+    return float(np.mean(model_s)), float(np.mean(rule_s)), {b: float(np.mean(v)) for b, v in blend_s.items()}
 
 
-def write_picks(report, prob, path):
-    idx = top6_index(report, prob)
+def write_picks(report, score, path):
+    idx = top6_index(report, score)
     picks = report.loc[idx, ['pair', 'scenario_id', 'agent_a', 'agent_b', 'guess_a', 'guess_b']].copy()
-    picks['score'] = prob[report.index.get_indexer(idx)]
+    picks['score'] = score[report.index.get_indexer(idx)]
     picks = picks.sort_values(['pair', 'score'], ascending=[True, False])
     picks['rank'] = picks.groupby('pair').cumcount()
     picks[['scenario_id', 'agent_a', 'agent_b', 'rank', 'guess_a', 'guess_b', 'score']].to_csv(path, index=False)
@@ -187,11 +227,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('features')
     ap.add_argument('out_folder')
-    ap.add_argument('--models', nargs='+', default=['lr', 'gbt', 'rank'], choices=['lr', 'gbt', 'rank'])
+    default_models = ['lr', 'gbt', 'rank'] + (['lgbm'] if LGBMRanker is not None else [])
+    ap.add_argument('--models', nargs='+', default=default_models, choices=['lr', 'gbt', 'rank', 'lgbm'])
     ap.add_argument('--drop', nargs='*', default=[], choices=sorted(FEATURE_GROUPS))
     ap.add_argument('--label', default='8', choices=TIMES)
     ap.add_argument('--cs', nargs='+', type=float, default=[0.01, 0.1, 1.0])
     args = ap.parse_args()
+    if 'lgbm' in args.models and LGBMRanker is None:
+        raise SystemExit('lgbm needs LightGBM: pip install --no-index lightgbm')
 
     os.makedirs(args.out_folder, exist_ok=True)
     tag = f'label{args.label}' + ''.join(f'_no-{g}' for g in args.drop)
@@ -210,28 +253,36 @@ def main():
         f'{train[f"hit{args.label}"].mean():.1%} of them are hits)')
     say(f'Report half: {report["pair"].nunique()} pairs')
 
+    rule_report = rule_score(report)
     picked = {'standard rule': top6_index(report, report['product'].to_numpy())}
+    learned = []
     for kind in args.models:
         say(f'\n[{kind}] choosing settings with 5-fold cross-validation on the tune half...')
-        if kind in ('lr', 'rank'):
-            cv = {c: cross_validate(tune, features, args.label, kind, c) for c in args.cs}
-            for c, (m, r) in cv.items():
-                say(f'  C = {c:<6g} cross-validated {args.label} s miss rate = {m:.4f}   (standard rule on the same folds: {r:.4f})')
-            best_c = min(cv, key=lambda c: cv[c][0])
-            say(f'  chosen C = {best_c:g}')
-        else:
-            best_c = 1.0
-            m, r = cross_validate(tune, features, args.label, kind, best_c)
-            say(f'  default settings: cross-validated {args.label} s miss rate = {m:.4f}   (standard rule on the same folds: {r:.4f})')
+        cs = args.cs if kind in ('lr', 'rank') else [1.0]
+        cv = {c: cross_validate(tune, features, args.label, kind, c) for c in cs}
+        for c, (m, r, blend) in cv.items():
+            name = f'C = {c:<6g}' if kind in ('lr', 'rank') else 'default settings'
+            say(f'  {name} cross-validated {args.label} s miss rate = {m:.4f}   (standard rule on the same folds: {r:.4f})')
+            say('      +rule, by beta: ' + ', '.join(f'{b:g}: {v:.4f}' for b, v in blend.items()))
+        c_model = min(cv, key=lambda c: cv[c][0])
+        c_blend, beta = min(((c, b) for c in cv for b in BETAS), key=lambda cb: (cv[cb[0]][2][cb[1]], cb[1]))
+        chosen = f'model alone C = {c_model:g}; {kind}+rule C = {c_blend:g}, ' if kind in ('lr', 'rank') else f'{kind}+rule '
+        say(f'  chosen: {chosen}beta = {beta:g}' + ('   (beta = 0 means the standard rule itself)' if beta == 0 else ''))
 
-        scorer = Scorer(kind, best_c).fit(train[features], train[f'hit{args.label}'], train['pair'])
-        prob = scorer.score(report[features])
+        scorer = Scorer(kind, c_model).fit(train[features], train[f'hit{args.label}'], train['pair'])
+        m = scorer.margin(report[features])
         path = os.path.join(args.out_folder, f'picks_{kind}_{tag}.csv')
-        picked[kind] = write_picks(report, prob, path)
+        picked[kind] = write_picks(report, sigmoid(m), path)
         say(f'  wrote {path}')
         if kind in ('lr', 'rank'):  # which features push the score up or down (scaled units)
             say(f'  biggest {kind} weights: '
                 + ', '.join(f'{k} {v:+.2f}' for k, v in scorer.weights(features).head(8).items()))
+        if c_blend != c_model:
+            m = Scorer(kind, c_blend).fit(train[features], train[f'hit{args.label}'], train['pair']).margin(report[features])
+        path = os.path.join(args.out_folder, f'picks_{kind}+rule_{tag}.csv')
+        picked[f'{kind}+rule'] = write_picks(report, rule_report + beta * m, path)
+        say(f'  wrote {path}')
+        learned += [kind, f'{kind}+rule']
 
     # ---- quick check on the report half, straight from the labels ----
     say(f'\nReport-half joint miss rate (lower is better):')
@@ -243,20 +294,20 @@ def main():
     say(f'{"best of 36":<16}' + ''.join(f'{best[t]:>9.3f}' for t in TIMES))
 
     say('\nShare of the gap (standard rule -> best of 36) closed:')
-    for name in args.models:
+    for name in learned:
         closed = [(rates['standard rule'][t] - rates[name][t]) / max(rates['standard rule'][t] - best[t], 1e-9)
                   for t in TIMES]
         say(f'{name:<16}' + ''.join(f'{x:>9.1%}' for x in closed))
 
     t = args.label
     say(f'\n{t} s miss rate by pair type (report half):')
-    say(f'{"pair type":<22}{"pairs":>7}' + ''.join(f'{n:>15}' for n in picked) + f'{"best of 36":>12}')
+    say(f'{"pair type":<20}{"pairs":>7}' + ''.join(f'{n:>15}' for n in picked) + f'{"best of 36":>12}')
     for ptype, part in report.groupby('pair_type'):
         n = int(part.groupby('pair')[f'valid{t}'].first().sum())
         if n < 50:
             continue
         cells = ''.join(f'{miss_rate(part, picked[name].intersection(part.index), t):>15.3f}' for name in picked)
-        say(f'{ptype:<22}{n:>7}{cells}{oracle_miss(part, t):>12.3f}')
+        say(f'{ptype:<20}{n:>7}{cells}{oracle_miss(part, t):>12.3f}')
 
     with open(os.path.join(args.out_folder, f'summary_{tag}.txt'), 'w') as f:
         f.write('\n'.join(lines) + '\n')
