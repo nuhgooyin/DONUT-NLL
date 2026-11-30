@@ -12,6 +12,8 @@ Options:
     --drop GROUP ...    leave out feature groups: confidence, distance, ahead, agents
     --label 3|5|8       which time's hit to learn (default 8)
     --cs 0.01 0.1 1     values of C to try for logistic regression (used by lr and rank)
+    --tune              lgbm tries the settings in LGBM_GRID (tree size, number of trees, learning rate)
+                        instead of just the first one; output files get "_tuned" in their name
 
 Models:
     lr      logistic regression on single candidates ("is this candidate correct?")
@@ -78,6 +80,14 @@ FEATURE_GROUPS = {
 SEED = 0
 PAIRS_PER_COMPARISON = 30   # ranking model: (correct, wrong) comparisons sampled per Waymo pair
 BETAS = [0.0, 0.03, 0.1, 0.3, 1.0, 3.0]   # weight of the model's score in the "+rule" versions
+LGBM_GRID = [   # settings tried with --tune; the first one is the default
+    dict(num_leaves=31, n_estimators=300, learning_rate=0.05, min_child_samples=50),
+    dict(num_leaves=15, n_estimators=300, learning_rate=0.05, min_child_samples=50),
+    dict(num_leaves=63, n_estimators=300, learning_rate=0.05, min_child_samples=50),
+    dict(num_leaves=31, n_estimators=600, learning_rate=0.03, min_child_samples=50),
+    dict(num_leaves=31, n_estimators=150, learning_rate=0.10, min_child_samples=50),
+    dict(num_leaves=31, n_estimators=300, learning_rate=0.05, min_child_samples=200),
+]
 
 
 def load(path):
@@ -126,9 +136,9 @@ class Scorer:
             self.model = HistGradientBoostingClassifier(random_state=SEED).fit(x, y)
         elif self.kind == 'lgbm':
             order = np.argsort(pairs, kind='stable')
-            self.model = LGBMRanker(objective='lambdarank', n_estimators=300, learning_rate=0.05,
-                                    num_leaves=31, min_child_samples=50, lambdarank_truncation_level=12,
-                                    random_state=SEED, verbose=-1)
+            settings = self.c if isinstance(self.c, dict) else LGBM_GRID[0]
+            self.model = LGBMRanker(objective='lambdarank', lambdarank_truncation_level=12,
+                                    random_state=SEED, verbose=-1, **settings)
             self.model.fit(x.iloc[order], y[order], group=runs(pairs[order]))
         else:
             self._fit_ranker(x, y, pairs)
@@ -166,6 +176,16 @@ class Scorer:
     def weights(self, features):
         coef = self.model[-1].coef_[0] if self.kind == 'lr' else self.model.coef_[0]
         return pd.Series(coef, index=features).sort_values(key=abs, ascending=False)
+
+
+def describe(kind, c):
+    """Short text for one setting: C for lr/rank, tree settings for lgbm."""
+    if kind in ('lr', 'rank'):
+        return f'C = {c:<6g}'
+    if kind == 'lgbm' and isinstance(c, dict):
+        return (f'leaves={c["num_leaves"]}, trees={c["n_estimators"]}, lr={c["learning_rate"]}, '
+                f'min_child={c["min_child_samples"]}')
+    return 'default settings'
 
 
 def rule_score(part):
@@ -232,12 +252,13 @@ def main():
     ap.add_argument('--drop', nargs='*', default=[], choices=sorted(FEATURE_GROUPS))
     ap.add_argument('--label', default='8', choices=TIMES)
     ap.add_argument('--cs', nargs='+', type=float, default=[0.01, 0.1, 1.0])
+    ap.add_argument('--tune', action='store_true')
     args = ap.parse_args()
     if 'lgbm' in args.models and LGBMRanker is None:
         raise SystemExit('lgbm needs LightGBM: pip install --no-index lightgbm')
 
     os.makedirs(args.out_folder, exist_ok=True)
-    tag = f'label{args.label}' + ''.join(f'_no-{g}' for g in args.drop)
+    tag = f'label{args.label}' + ''.join(f'_no-{g}' for g in args.drop) + ('_tuned' if args.tune else '')
     features = [c for g, cols in FEATURE_GROUPS.items() if g not in args.drop for c in cols]
     lines = []
 
@@ -258,16 +279,27 @@ def main():
     learned = []
     for kind in args.models:
         say(f'\n[{kind}] choosing settings with 5-fold cross-validation on the tune half...')
-        cs = args.cs if kind in ('lr', 'rank') else [1.0]
-        cv = {c: cross_validate(tune, features, args.label, kind, c) for c in cs}
-        for c, (m, r, blend) in cv.items():
-            name = f'C = {c:<6g}' if kind in ('lr', 'rank') else 'default settings'
-            say(f'  {name} cross-validated {args.label} s miss rate = {m:.4f}   (standard rule on the same folds: {r:.4f})')
+        if kind in ('lr', 'rank'):
+            settings = list(args.cs)
+        elif kind == 'lgbm':
+            settings = LGBM_GRID if args.tune else LGBM_GRID[:1]
+        else:
+            settings = [1.0]
+        cv = {}
+        for i, c in enumerate(settings):
+            cv[i] = cross_validate(tune, features, args.label, kind, c)
+            m, r, blend = cv[i]
+            say(f'  {describe(kind, c)} cross-validated {args.label} s miss rate = {m:.4f}   (standard rule on the same folds: {r:.4f})')
             say('      +rule, by beta: ' + ', '.join(f'{b:g}: {v:.4f}' for b, v in blend.items()))
-        c_model = min(cv, key=lambda c: cv[c][0])
-        c_blend, beta = min(((c, b) for c in cv for b in BETAS), key=lambda cb: (cv[cb[0]][2][cb[1]], cb[1]))
-        chosen = f'model alone C = {c_model:g}; {kind}+rule C = {c_blend:g}, ' if kind in ('lr', 'rank') else f'{kind}+rule '
-        say(f'  chosen: {chosen}beta = {beta:g}' + ('   (beta = 0 means the standard rule itself)' if beta == 0 else ''))
+        i_model = min(cv, key=lambda i: cv[i][0])
+        i_blend, beta = min(((i, b) for i in cv for b in BETAS), key=lambda ib: (cv[ib[0]][2][ib[1]], ib[1]))
+        c_model, c_blend = settings[i_model], settings[i_blend]
+        if len(settings) > 1:
+            say(f'  chosen: model alone [{describe(kind, c_model)}]; {kind}+rule [{describe(kind, c_blend)}], beta = {beta:g}')
+        else:
+            say(f'  chosen: {kind}+rule beta = {beta:g}')
+        if beta == 0:
+            say('   (beta = 0 means the standard rule itself)')
 
         scorer = Scorer(kind, c_model).fit(train[features], train[f'hit{args.label}'], train['pair'])
         m = scorer.margin(report[features])
@@ -277,7 +309,7 @@ def main():
         if kind in ('lr', 'rank'):  # which features push the score up or down (scaled units)
             say(f'  biggest {kind} weights: '
                 + ', '.join(f'{k} {v:+.2f}' for k, v in scorer.weights(features).head(8).items()))
-        if c_blend != c_model:
+        if i_blend != i_model:
             m = Scorer(kind, c_blend).fit(train[features], train[f'hit{args.label}'], train['pair']).margin(report[features])
         path = os.path.join(args.out_folder, f'picks_{kind}+rule_{tag}.csv')
         picked[f'{kind}+rule'] = write_picks(report, rule_report + beta * m, path)
