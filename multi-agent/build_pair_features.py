@@ -28,6 +28,12 @@ information:
                   apart they are now), head_diff (angle between their current headings,
                   ranging from 0 to pi).
 
+    - motion      how plausible each guess is for its own agent. fwd_a3/5/8 and lat_a3/5/8 = how far A's
+                  guessed point is ahead of / to the left of where A is now, measured along A's current
+                  heading (negative = behind / right). vratio_a3 and vratio_a8 = the average speed the guess
+                  implies (distance from A's current position divided by the time) divided by A's current
+                  speed (at least 0.5 m/s), capped at 20. The same for B: fwd_b3/5/8, lat_b3/5/8, vratio_b3/8.
+
   Labels          (only for training and checking)
     - hit3/5/8    1 if BOTH of the candidate's guesses are inside their own miss box at that time; 0 otherwise
     
@@ -64,7 +70,9 @@ ID_COLS = ['scenario_id', 'agent_a', 'agent_b', 'guess_a', 'guess_b', 'pair_type
 FEATURE_COLS = (['conf_a', 'conf_b', 'product', 'rank_a', 'rank_b']
                 + [f'd{t}' for t in TIMES] + ['d_min', 'close']
                 + [f'{k}{t}' for t in TIMES for k in ('ahead', 'side')]
-                + ['type_a', 'type_b', 'speed_a', 'speed_b', 'cur_dist', 'head_diff'])
+                + ['type_a', 'type_b', 'speed_a', 'speed_b', 'cur_dist', 'head_diff']
+                + [f'{k}_{w}{t}' for w in ('a', 'b') for k in ('fwd', 'lat') for t in TIMES]
+                + [f'vratio_{w}{t}' for w in ('a', 'b') for t in ('3', '8')])
 LABEL_COLS = [f'{k}{t}' for t in TIMES for k in ('hit', 'valid')]
 
 
@@ -98,6 +106,33 @@ def wrap(angle):
     return (angle + math.pi) % (2 * math.pi) - math.pi
 
 
+def own_motion(p, state, who):
+    """For each of one agent's 6 guesses: where the guess is relative to where the agent is now
+    (ahead / to the left, along its current heading) and the average speed it implies compared
+    with the agent's current speed. Returns a list of 6 dicts."""
+    nan = float('nan')
+    out = [{} for _ in range(6)]
+    ok = state is not None and state[f'{who}_valid'] > 0
+    if ok:
+        x0, y0, h = state[f'{who}_x'], state[f'{who}_y'], state[f'{who}_heading']
+        c, s = math.cos(h), math.sin(h)
+        speed_now = max(math.hypot(state[f'{who}_vx'], state[f'{who}_vy']), 0.5)
+    for g in range(6):
+        for name, t in TIMES.items():
+            if ok:
+                dx, dy = p[g, t, 0] - x0, p[g, t, 1] - y0
+                out[g][f'fwd_{who}{name}'] = cap(dx * c + dy * s)
+                out[g][f'lat_{who}{name}'] = cap(-dx * s + dy * c)
+                if name in ('3', '8'):
+                    implied = math.hypot(dx, dy) / float(name)
+                    out[g][f'vratio_{who}{name}'] = min(implied / speed_now, 20.0)
+            else:
+                out[g][f'fwd_{who}{name}'] = out[g][f'lat_{who}{name}'] = nan
+                if name in ('3', '8'):
+                    out[g][f'vratio_{who}{name}'] = nan
+    return out
+
+
 def candidate_features(pa, pia, pb, pib, state, type_a, type_b):
     """Features for all 36 candidates, in order (i, j) = (0,0), (0,1), ..., (5,5).
 
@@ -121,6 +156,7 @@ def candidate_features(pa, pia, pb, pib, state, type_a, type_b):
         cos_a = sin_a = nan
         agents = {'speed_a': nan, 'speed_b': nan, 'cur_dist': nan, 'head_diff': nan}
 
+    motion_a, motion_b = own_motion(pa, state, 'a'), own_motion(pb, state, 'b')
     rows = []
     for i in range(6):
         for j in range(6):
@@ -139,6 +175,8 @@ def candidate_features(pa, pia, pb, pib, state, type_a, type_b):
             f['close'] = int(min(dists) < CLOSE_M)
             f['type_a'], f['type_b'] = type_a, type_b
             f.update(agents)
+            f.update(motion_a[i])
+            f.update(motion_b[j])
             rows.append(f)
     return rows
 

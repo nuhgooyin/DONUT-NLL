@@ -9,7 +9,7 @@ Usage:
 
 Options:
     --models lr gbt rank lgbm    which models to train (default: lr, gbt, rank, plus lgbm if LightGBM is installed)
-    --drop GROUP ...    leave out feature groups: confidence, distance, ahead, agents
+    --drop GROUP ...    leave out feature groups: confidence, distance, ahead, agents, motion
     --label 3|5|8       which time's hit to learn (default 8)
     --cs 0.01 0.1 1     values of C to try for logistic regression (used by lr and rank)
     --tune              lgbm tries the settings in LGBM_GRID (tree size, number of trees, learning rate)
@@ -78,6 +78,8 @@ FEATURE_GROUPS = {
                  'd_rel3', 'd_rel5', 'd_rel8', 'd_rank3', 'd_rank5', 'd_rank8'],
     'ahead': ['ahead3', 'side3', 'ahead5', 'side5', 'ahead8', 'side8'],
     'agents': ['ped_a', 'cyc_a', 'ped_b', 'cyc_b', 'speed_a', 'speed_b', 'cur_dist', 'head_diff'],
+    'motion': [f'{k}_{w}{t}' for w in ('a', 'b') for k in ('fwd', 'lat') for t in TIMES]
+              + [f'vratio_{w}{t}' for w in ('a', 'b') for t in ('3', '8')],
 }
 SEED = 0
 PAIRS_PER_COMPARISON = 30   # ranking model: (correct, wrong) comparisons sampled per Waymo pair
@@ -271,6 +273,11 @@ def main():
         lines.append(text)
 
     df = load(args.features)
+    missing = [c for c in features if c not in df.columns]
+    if missing:  # e.g. a table built before the motion features existed
+        features = [c for c in features if c in df.columns]
+        say(f'Note: {len(missing)} feature columns are not in this table and were skipped '
+            f'(rebuild it with the current build_pair_features.py to use them)')
     tune, report = df[df['half'] == 'tune'], df[df['half'] == 'report']
     train = tune[tune[f'valid{args.label}'] == 1]
     say(f'Run: {tag}   features used: {len(features)}')
