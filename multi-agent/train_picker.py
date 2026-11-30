@@ -1,4 +1,4 @@
-"""Train the learned pair picker and write its picks for the report half.
+"""Trains the learned picker and writes its picks for the report half.
 
 Usage:
     python train_picker.py <pair_features.csv.gz> <out_folder> [options]
@@ -14,6 +14,8 @@ Options:
     --cs 0.01 0.1 1     values of C to try for logistic regression (used by lr and rank)
     --tune              lgbm tries the settings in LGBM_GRID (tree size, number of trees, learning rate)
                         instead of just the first one; output files get "_tuned" in their name
+    --betas 0 0.03 ...  values of beta to try for the "+rule" versions (default: BETAS); output files get
+                        "_betas" in their name when this is set
 
 Models:
     lr      logistic regression on single candidates ("is this candidate correct?")
@@ -216,11 +218,11 @@ def oracle_miss(part, t):
     return float(1 - hit[valid == 1].mean())
 
 
-def cross_validate(tune, features, label, kind, c):
+def cross_validate(tune, features, label, kind, c, betas=BETAS):
     """5-fold cross-validation inside the tune half, grouped by pair. Returns the mean miss rate of
     the top 6 at the label time for: the model alone, the standard rule (same folds), and
     rule + beta * model for every beta in BETAS."""
-    model_s, rule_s, blend_s = [], [], {b: [] for b in BETAS}
+    model_s, rule_s, blend_s = [], [], {b: [] for b in betas}
     for fit_idx, val_idx in GroupKFold(n_splits=5).split(tune, groups=tune['pair']):
         fit, val = tune.iloc[fit_idx], tune.iloc[val_idx]
         fit = fit[fit[f'valid{label}'] == 1]
@@ -228,7 +230,7 @@ def cross_validate(tune, features, label, kind, c):
         rule = rule_score(val)
         model_s.append(miss_rate(val, top6_index(val, m), label))
         rule_s.append(miss_rate(val, top6_index(val, val['product'].to_numpy()), label))
-        for b in BETAS:
+        for b in betas:
             blend_s[b].append(miss_rate(val, top6_index(val, rule + b * m), label))
     return float(np.mean(model_s)), float(np.mean(rule_s)), {b: float(np.mean(v)) for b, v in blend_s.items()}
 
@@ -253,12 +255,14 @@ def main():
     ap.add_argument('--label', default='8', choices=TIMES)
     ap.add_argument('--cs', nargs='+', type=float, default=[0.01, 0.1, 1.0])
     ap.add_argument('--tune', action='store_true')
+    ap.add_argument('--betas', nargs='+', type=float, default=None)
     args = ap.parse_args()
+    betas = args.betas if args.betas is not None else BETAS
     if 'lgbm' in args.models and LGBMRanker is None:
         raise SystemExit('lgbm needs LightGBM: pip install --no-index lightgbm')
 
     os.makedirs(args.out_folder, exist_ok=True)
-    tag = f'label{args.label}' + ''.join(f'_no-{g}' for g in args.drop) + ('_tuned' if args.tune else '')
+    tag = f'label{args.label}' + ''.join(f'_no-{g}' for g in args.drop) + ('_tuned' if args.tune else '') + ('_betas' if args.betas is not None else '')
     features = [c for g, cols in FEATURE_GROUPS.items() if g not in args.drop for c in cols]
     lines = []
 
@@ -287,12 +291,12 @@ def main():
             settings = [1.0]
         cv = {}
         for i, c in enumerate(settings):
-            cv[i] = cross_validate(tune, features, args.label, kind, c)
+            cv[i] = cross_validate(tune, features, args.label, kind, c, betas)
             m, r, blend = cv[i]
             say(f'  {describe(kind, c)} cross-validated {args.label} s miss rate = {m:.4f}   (standard rule on the same folds: {r:.4f})')
             say('      +rule, by beta: ' + ', '.join(f'{b:g}: {v:.4f}' for b, v in blend.items()))
         i_model = min(cv, key=lambda i: cv[i][0])
-        i_blend, beta = min(((i, b) for i in cv for b in BETAS), key=lambda ib: (cv[ib[0]][2][ib[1]], ib[1]))
+        i_blend, beta = min(((i, b) for i in cv for b in betas), key=lambda ib: (cv[ib[0]][2][ib[1]], ib[1]))
         c_model, c_blend = settings[i_model], settings[i_blend]
         if len(settings) > 1:
             say(f'  chosen: model alone [{describe(kind, c_model)}]; {kind}+rule [{describe(kind, c_blend)}], beta = {beta:g}')
