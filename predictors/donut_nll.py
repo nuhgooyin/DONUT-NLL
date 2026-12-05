@@ -76,6 +76,8 @@ class DonutNLL(pl.LightningModule):
             Number of epochs used by the learning-rate decay schedule.
         lambda_smooth:
             Nonnegative weight on squared second differences of predicted XY positions.
+        checkpoint_social:
+            Recompute social attention activations during backward to reduce GPU memory.
     """
 
     def __init__(
@@ -102,6 +104,7 @@ class DonutNLL(pl.LightningModule):
         weight_decay,
         decay_epochs,
         lambda_smooth=0.0,
+        checkpoint_social=False,
         **_,
     ):
         super().__init__()
@@ -119,6 +122,7 @@ class DonutNLL(pl.LightningModule):
             'radius_r': dec_radius_r,
             'radius_s': dec_radius_s,
             'edge_limit': edge_limit,
+            'checkpoint_social': checkpoint_social,
         }
 
         mode_config = {
@@ -615,6 +619,7 @@ class DonutNLL(pl.LightningModule):
         parser.add_argument('--dec_attn_repetitions', type=int, default=2)
         parser.add_argument('--dec_radius_r', type=float, default=50)
         parser.add_argument('--dec_radius_s', type=float, default=50)
+        parser.add_argument('--checkpoint_social', action='store_true')
         parser.add_argument(
             '--position_distribution', type=str, default='generalized_gaussian'
         )

@@ -4,7 +4,7 @@
 
 Does a smoothness penalty reduce acceleration and jerk in predicted trajectories while preserving forecasting accuracy? We compare the original DONUT-NLL loss with the same architecture and a smoothness weight of 0.05. Both arms use the same training provenance and validation scenes.
 
-**Matched Waymo results pending.** Two prior smoke-test records contain hyperparameters only. The team experiment log reports that the released 228,300-step model reached soft mAP 0.5090, mAP 0.5060 and miss rate 0.0888 with the window policy, and minFDE 1.0087 m with the distance policy. These are historical benchmarks. Local tests verified the training objective, numerical evaluation and job wiring. See [the progress log](SMOOTHNESS_PROGRESS.md) and [machine-readable status](SMOOTHNESS_RESULTS.json).
+**Matched Waymo results pending.** Killarney baseline task `8522948_0` failed with CUDA out of memory after 28:59 and left a periodic checkpoint. Smoothness task `8522948_1` was still running in the last reported status. The cluster inventory also found a 20-step smoke checkpoint and the team's released 228,300-step model. The team experiment log reports that the released model reached soft mAP 0.5090, mAP 0.5060 and miss rate 0.0888 with the window policy, and minFDE 1.0087 m with the distance policy. These are historical benchmarks. See [the progress log](SMOOTHNESS_PROGRESS.md) and [machine-readable status](SMOOTHNESS_RESULTS.json).
 
 ## Method
 
@@ -73,6 +73,44 @@ Each arm consumes 32,000 scene exposures at 500 optimizer steps, batch 2 per GPU
 
 The job arrays map task `0` to the baseline and task `1` to smoothness. They write periodic and final checkpoints to `ckpts/{baseline,smoothness}/last.ckpt` under `RUN_DIR`, Lightning CSVs to `csv_logs/`, and metrics and 2 Hz prediction exports to `validation/`. The final training log should record the actual optimizer step. The default validation subset is the first 1,000 sorted processed scene filenames. Set `VAL_SCENES=0` to use the full validation split. To preserve a completed subset, submit full validation with `--export=ALL,VALIDATION_DIR="$RUN_DIR/validation-full"` and use that directory for comparison. An interrupted job with an existing checkpoint can be resubmitted with the same training options, `--array` set to its failed task ID, and `--export=ALL,RESUME=1`. Record any interruption in the report.
 
+### Resume after the baseline GPU OOM
+
+The baseline log shows GPU memory exhaustion in the refiner's social attention and a 104 MiB `last.ckpt` exists. The updated training wrapper defaults to `--checkpoint_social`, which recomputes social attention activations during the backward pass to reduce memory. The flag preserves the model parameters, loss, batch size and optimizer budget. The team runbook records this technique for crowded Waymo scenes. Treat a mid-epoch resume as a limitation because it can alter the sequence of training batches.
+
+Push the recovery patch from the local checkout, then pull it on Killarney. Use the original run directory and checkpoint to resume task `0`.
+
+```bash
+cd "$HOME/scratch/DONUT-NLL"
+git pull --ff-only origin Andrew_Smoothness
+export DATA_ROOT="$HOME/scratch/DONUT-NLL-og/data"
+export PYTHON_BIN="$PWD/.venv/bin/python"
+export ACCOUNT=aip-ajbonner
+RUN_DIR="$HOME/scratch/DONUT-NLL-smoothness-v2-results/smoothness-pair-v2-20261204-202408-AcjlUf"
+RUN_NAME=${RUN_DIR##*/}
+
+resume_arm() {
+  sbatch --parsable --array="$1" --job-name="${RUN_NAME}-resume-$1" \
+    --export=ALL,RESUME=1,CHECKPOINT_SOCIAL=1,BATCH_SIZE=2,ACC_BATCH_SIZE=64,SEED=0,NUM_WORKERS=4 \
+    --account="$ACCOUNT" --gpus-per-node=h100:4 --ntasks-per-node=4 --mem=128G \
+    --output="$RUN_DIR/logs/resume-%A_%a.out" slurm/smoothness_train.sh "$DATA_ROOT" "$RUN_DIR" 500
+}
+
+base_retry=$(resume_arm 0)
+printf 'Baseline retry %s\n' "$base_retry"
+sacct -X -j "${base_retry%%;*},8522948" --format=JobID,State,Elapsed,ExitCode
+```
+
+Keep the original smoothness task `8522948_1` if it succeeds. If it also fails with an OOM and has a periodic checkpoint at `$RUN_DIR/ckpts/smoothness/last.ckpt`, submit `smooth_train=$(resume_arm 1)` in the same shell and use that job ID below. Check that each resumed job restores the checkpoint and writes the final checkpoint at step 500. Once both training jobs succeed, replace the validation array that depended on the failed baseline.
+
+```bash
+# Use the retry job ID here if smoothness also had to resume.
+smooth_train=${smooth_train:-8522948_1}
+val=$(sbatch --parsable --job-name="${RUN_NAME}-val-retry" --account="$ACCOUNT" \
+  --gpus-per-node=h100:1 --mem=64G --dependency="afterok:${base_retry%%;*}:${smooth_train%%;*}" \
+  --output="$RUN_DIR/logs/val-%A_%a.out" slurm/smoothness_validate.sh "$DATA_ROOT" "$RUN_DIR" 1000)
+printf 'Replacement validation %s\n' "$val"
+```
+
 ### Check that the model works
 
 ```bash
@@ -139,4 +177,4 @@ Report the paired change in jerk and acceleration alongside the change in both a
 
 ## AI usage disclosure
 
-I used OpenAI Codex to audit training, evaluation and Git history, identify loss masking and auxiliary horizon bugs, revise training, checkpoint and Waymo transform code, implement validation metrics and paired scoring, draft the SLURM scripts, run local verification, and prepare reproduction and report material. The validation table remains pending cluster execution. This disclosure covers the December 4, 2026 assistance.
+I used OpenAI Codex to audit training, evaluation and Git history, identify loss masking and auxiliary horizon bugs, diagnose a CUDA out-of-memory failure, add social attention activation checkpointing, revise checkpoint and Waymo transform code, implement validation metrics and paired scoring, draft the SLURM scripts, run local verification, and prepare reproduction and report material. The validation table remains pending cluster execution. This disclosure covers the December 4, 2026 assistance.

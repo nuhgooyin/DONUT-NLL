@@ -1,6 +1,9 @@
 {
-  "status": "pending",
-  "reason": "No completed matched Waymo training or validation artifacts were available on 2026-12-04.",
+  "status": "baseline_failed",
+  "reason": "Baseline task 8522948_0 failed after 28:59 with CUDA out of memory in the refiner's social attention. A periodic baseline checkpoint exists. Smoothness task 8522948_1 was last reported running.",
+  "training_job_id": "8522948",
+  "validation_job_id": "8522949",
+  "run_directory": "~/scratch/DONUT-NLL-smoothness-v2-results/smoothness-pair-v2-20261204-202408-AcjlUf",
   "planned_training_steps": 500,
   "planned_effective_batch_size": 64,
   "planned_training_seed": 0,

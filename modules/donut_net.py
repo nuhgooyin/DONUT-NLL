@@ -13,6 +13,7 @@
 # limitations under the License.
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
 
 from layers import TemporalAttention, RoadAttention, SocialAttention, ModeAttention
 from layers import Tokenizer, Detokenizer
@@ -25,9 +26,11 @@ class DonutNet(nn.Module):
     def __init__(
             self, hidden_dim, t_per_tok, type_count, pos_params_per_dim,
             over_predict, has_feature_input, has_feature_output,
-            order, repetitions, radius_r, radius_s, edge_limit, mode_config):
+            order, repetitions, radius_r, radius_s, edge_limit, mode_config,
+            checkpoint_social=False):
         super().__init__()
         self.edge_limit = edge_limit
+        self.checkpoint_social = checkpoint_social
         if any([c not in 'trsm' for c in order]):
             raise ValueError(f'only t, r, s and m are valid, not', order)
         self.order = order
@@ -124,6 +127,7 @@ class DonutNet(nn.Module):
         temps = []
         attn_i = 0
         t_i = 0
+        checkpoint_social = self.checkpoint_social and self.training and torch.is_grad_enabled()
         for _ in range(self.repetitions):
             for c in self.order:
                 if c == 't':
@@ -139,7 +143,11 @@ class DonutNet(nn.Module):
                     x = self.attentions[attn_i](
                         pl_x, edges_l, pl_rel, x)
                 elif c == 's':
-                    x = self.attentions[attn_i](x, tok_pos, tok_head, edges_s)
+                    attention = self.attentions[attn_i]
+                    if checkpoint_social:
+                        x = checkpoint(attention, x, tok_pos, tok_head, edges_s, use_reentrant=False)
+                    else:
+                        x = attention(x, tok_pos, tok_head, edges_s)
                 elif c == 'm':
                     x = self.attentions[attn_i](x, tok_pos, tok_head, edges_m,
                                                 pred_step=pred_step)

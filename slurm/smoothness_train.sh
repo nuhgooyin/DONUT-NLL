@@ -46,9 +46,13 @@ elif [[ -n ${INIT_CHECKPOINT:-} ]]; then
     [[ -s "$INIT_CHECKPOINT" ]] || { echo "Missing initialization checkpoint: $INIT_CHECKPOINT" >&2; exit 2; }
     start_args+=(--init_checkpoint "$INIT_CHECKPOINT")
 fi
+if [[ ${CHECKPOINT_SOCIAL:-1} == 1 ]]; then
+    start_args+=(--checkpoint_social)
+fi
 
 echo "Commit: $(git rev-parse HEAD)"
 echo "Training $name at lambda=$lambda_smooth for $max_steps optimizer steps with $devices GPU(s), seed $seed"
+echo "Social attention activation checkpointing: ${CHECKPOINT_SOCIAL:-1}"
 srun --kill-on-bad-exit=1 "$python_bin" -u train_donut_nll.py \
     --dataset waymo --data_root "$data_root" --name "$name" \
     --ckpt_root "$run_dir/ckpts" --log_root "$run_dir/csv_logs" \
