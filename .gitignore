@@ -218,3 +218,26 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# DONUT-NLL data and generated experiment artifacts
+/data/
+/data_sub*/
+/ckpts/
+/checkpoints/
+/csv_logs/
+/logs/
+/slurm_logs/
+/samples/
+/smoothness_runs/
+slurm-*.out
+*.ckpt
+*.pt
+*.pth
+
+# Local credentials
+/.aws/
+/.ssh/
+.env.*
+!.env.example
+*.pem
+*.key

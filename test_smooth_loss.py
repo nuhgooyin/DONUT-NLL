@@ -26,13 +26,12 @@ import torch
 # ║  SECTION A — pure math unit tests (no project imports needed)   ║
 # ╚══════════════════════════════════════════════════════════════════╝
 
-# Inline copy of DonutNLL._smooth_loss — zero project dependencies.
 def _smooth_loss_fn(pos: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    """Verbatim copy of DonutNLL._smooth_loss for standalone testing."""
+    """Reference calculation for standalone testing."""
     vel    = pos[:, :, 1:, :] - pos[:, :, :-1, :]   # [N, K, T-1, 2]
     acc    = vel[:, :, 1:, :] - vel[:, :, :-1, :]   # [N, K, T-2, 2]
     acc_sq = (acc ** 2).sum(dim=-1)                  # [N, K, T-2]
-    acc_mask = mask[:, 2:].float().unsqueeze(1)       # [N, 1, T-2]
+    acc_mask = mask.unfold(1, 3, 1).all(dim=-1).unsqueeze(1)  # [N, 1, T-2]
     acc_sq   = acc_sq * acc_mask
     denom    = acc_mask.sum() * acc_sq.shape[1]
     return acc_sq.sum() / denom.clamp(min=1.0)
@@ -223,16 +222,47 @@ def run_integration_tests():
         assert not torch.isnan(out3['loss']), f"NaN loss for loss_type={lt}"
         print(f"[PASS] loss_type={lt:<10}                  loss={out3['loss'].item():.4f}")
 
-    # B-4: _smooth_loss on model matches inline fn on same tensor
+    # B-4: compare against the reference with validity gaps and check gradients.
     pos_t = torch.randn(4, 6, 20, 2)
-    msk_t = torch.ones(4, 20, dtype=torch.bool)
+    pos_t.requires_grad_()
+    msk_t = torch.arange(20).expand(4, -1) % 5 != 1
     from predictors.donut_nll import DonutNLL as _DN
     l_model  = _DN._smooth_loss(pos_t, msk_t)
     l_inline = _smooth_loss_fn(pos_t, msk_t)
     assert abs(l_model.item() - l_inline.item()) < 1e-6, (
         f"Model and inline implementations differ: {l_model.item()} vs {l_inline.item()}"
     )
-    print(f"[PASS] model._smooth_loss matches inline fn     Δ={abs(l_model.item()-l_inline.item()):.2e}")
+    l_model.backward()
+    assert pos_t.grad.isfinite().all()
+    assert not pos_t.grad.masked_select(~msk_t[:, None, :, None]).any()
+    assert pos_t.grad.abs().sum() > 0
+    print("[PASS] model smoothness with validity gaps and gradients")
+
+    # B-5: the auxiliary means already start at the second token, so every
+    # eligible auxiliary point must contribute, including its first token.
+    m = make_model(0.05)
+    overp_pos = torch.zeros(4, m.num_modes, m.t_pred - m.t_per_tok, 2)
+    overp_pos[:, :, 0, 0] = 3
+    overp_pos.requires_grad_()
+    overp = factory.build(
+        pos=overp_pos,
+        pos_params=torch.zeros_like(overp_pos),
+        head=torch.zeros_like(overp_pos[..., 0]),
+        head_params=torch.zeros_like(overp_pos[..., 0]),
+        logits=torch.zeros(4, m.num_modes),
+        cumsum_uncertainty=False,
+    )
+    main = make_traj_distr(m, factory)
+    batch = make_batch(m)
+    regularized = m.compute_loss(batch, [[main, overp]])
+    expected_smooth = _smooth_loss_fn(main.position_mean, make_mask(4, m.t_pred)) + 9 / 8
+    torch.testing.assert_close(regularized['smooth'], expected_smooth)
+    regularized['loss'].backward()
+    assert overp_pos.grad.isfinite().all()
+    m.lambda_smooth = 0.0
+    baseline = m.compute_loss(batch, [[main, overp]])
+    torch.testing.assert_close(regularized['loss'], baseline['loss'] + 0.05 * expected_smooth)
+    print("[PASS] auxiliary horizon and weighted objective")
 
     print()
 

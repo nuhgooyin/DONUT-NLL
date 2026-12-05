@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 from copy import deepcopy
 
 import pytorch_lightning as pl
@@ -73,6 +74,8 @@ class DonutNLL(pl.LightningModule):
             Weight decay used for regularized parameters.
         decay_epochs:
             Number of epochs used by the learning-rate decay schedule.
+        lambda_smooth:
+            Nonnegative weight on squared second differences of predicted XY positions.
     """
 
     def __init__(
@@ -106,6 +109,9 @@ class DonutNLL(pl.LightningModule):
 
         if loss_type not in {'wta', 'traj_nll', 'step_nll'}:
             raise ValueError(f'loss_type {loss_type} not supported.')
+        self.lambda_smooth = float(lambda_smooth)
+        if not math.isfinite(self.lambda_smooth) or self.lambda_smooth < 0.0:
+            raise ValueError('lambda_smooth must be finite and nonnegative')
 
         level_config = {
             'order': dec_attn_order,
@@ -186,7 +192,10 @@ class DonutNLL(pl.LightningModule):
         self.lr = lr
         self.weight_decay = weight_decay
         self.decay_epochs = decay_epochs
-        self.lambda_smooth = float(lambda_smooth)
+
+    def on_load_checkpoint(self, checkpoint):
+        super().on_load_checkpoint(checkpoint)
+        self.loaded_checkpoint_step = checkpoint.get('global_step')
 
     def forward(self, inp):
         """Run a forward pass and return trajectory distributions.
@@ -422,32 +431,12 @@ class DonutNLL(pl.LightningModule):
         pos: torch.Tensor,
         mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Acceleration-based smoothness loss on predicted trajectory means."""
-        # Only use the portion of the mask corresponding to the predicted
-        # trajectory. This is important for overprediction distributions,
-        # whose horizon can be shorter than the full prediction mask.
-        T = pos.shape[2]
-        mask = mask[:, :T]
-
-        # velocity: [N, K, T-1, 2]
-        vel = pos[:, :, 1:, :] - pos[:, :, :-1, :]
-
-        # acceleration: [N, K, T-2, 2]
-        acc = vel[:, :, 1:, :] - vel[:, :, :-1, :]
-
-        # squared L2 acceleration: [N, K, T-2]
-        acc_sq = (acc ** 2).sum(dim=-1)
-
-        # Need p[t], p[t+1], p[t+2] all valid.
-        # [N, T-2] -> [N, 1, T-2]
-        acc_mask = mask[:, 2:].float().unsqueeze(1)
-
-        acc_sq = acc_sq * acc_mask
-
-        # Number of valid (agent, mode, timestep) entries
-        denom = acc_mask.sum() * acc_sq.shape[1]
-
-        return acc_sq.sum() / denom.clamp(min=1.0)
+        """Average squared XY second difference over valid windows and all modes."""
+        valid = mask[:, :-2] & mask[:, 1:-1] & mask[:, 2:]
+        second_diff = pos.diff(n=2, dim=2)
+        second_diff = second_diff.masked_fill(~valid[:, None, :, None], 0.0)
+        count = valid.sum() * pos.shape[1]
+        return second_diff.square().sum() / count.clamp_min(1)
 
     def compute_loss(self, data, traj_distrs):
 
@@ -475,7 +464,7 @@ class DonutNLL(pl.LightningModule):
                     total_loss += loss
                     if self.lambda_smooth > 0.0:
                         smooth_total += self._smooth_loss(
-                            traj_distr.position.loc[:, :, s:, :],
+                            traj_distr.position_mean,
                             pred_mask[:, s:],
                         )
         elif self.loss_type in {'traj_nll', 'step_nll'}:
@@ -488,7 +477,7 @@ class DonutNLL(pl.LightningModule):
                     total_loss += loss
                     if self.lambda_smooth > 0.0:
                         smooth_total += self._smooth_loss(
-                            traj_distr.position.loc[:, :, s:, :],
+                            traj_distr.position_mean,
                             pred_mask[:, s:],
                         )
         else:

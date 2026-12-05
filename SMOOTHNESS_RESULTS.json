@@ -1,0 +1,12 @@
+{
+  "status": "pending",
+  "reason": "No completed matched Waymo training or validation artifacts were available on 2026-12-04.",
+  "planned_training_steps": 500,
+  "planned_effective_batch_size": 64,
+  "planned_training_seed": 0,
+  "planned_validation_scenes": 1000,
+  "models": [
+    {"model": "baseline", "lambda_smooth": 0.0, "training_steps": null, "metrics": null},
+    {"model": "smoothness", "lambda_smooth": 0.05, "training_steps": null, "metrics": null}
+  ]
+}
