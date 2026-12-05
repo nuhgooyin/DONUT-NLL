@@ -1,4 +1,4 @@
-% Prism snippet. Use \usepackage{amsmath,booktabs}.
+% Prism snippet. Use \usepackage{amsmath,amssymb,booktabs}.
 \paragraph{Trajectory smoothness regularization.}
 Trajectory forecasts can exhibit rapid changes in velocity even when their
 positions remain close to observed points. We regularize the predicted mode
@@ -22,36 +22,50 @@ each rank normalizes its microbatch before gradient averaging.
 \paragraph{Experimental protocol.}
 The matched comparison varies $\lambda_{\mathrm{smooth}}$ between 0 and 0.05
 and shares data, model settings, seed, optimizer-step budget and effective
-batch size. The planned short run uses 500 steps and an effective batch size
-of 64. Both arms predict the same Waymo validation targets using the six
-native mixture mean trajectories. At $\Delta t=0.1\,\mathrm{s}$, acceleration
+batch size. Both arms train for 500 optimizer steps with seed 0 and an effective
+batch size of 64. The evaluation uses six native mixture mean trajectories for
+each of 4,358 Waymo targets in the same 1,000 validation scenes. Native minADE
+and minFDE use the 10 Hz grid, selecting the best mode by mean error across
+valid future frames and by error at the last valid frame, respectively.
+At $\Delta t=0.1\,\mathrm{s}$, acceleration
 and jerk magnitudes are $\|\Delta^2 p\|_2/\Delta t^2$ and
 $\|\Delta^3 p\|_2/\Delta t^3$. We weight modes by their final-step mixture
-probabilities and average over valid agent-time windows. The local Waymo-style
-scorer aggregates forecasting metrics on the 2 Hz native mode exports.
+probabilities and average over valid agent-time windows.
 
 \begin{table*}[t]
 \centering
-\caption{Matched Waymo validation comparison. Entries are pending until both
-checkpoints and their validation metrics are available. Acceleration is in
-$\mathrm{m/s^2}$ and jerk is in $\mathrm{m/s^3}$.}
+\caption{Matched Waymo validation results for native mixture mean trajectories.
+Displacement errors are in metres. Acceleration is in $\mathrm{m/s^2}$ and
+jerk is in $\mathrm{m/s^3}$. Relative changes compare the regularized model
+with the baseline.}
 \label{tab:donut-smoothness}
 \small
-\begin{tabular}{lrrrrrrrrrr}
+\begin{tabular}{lrrrrrr}
 \toprule
-Model & $\lambda$ & Steps & Soft mAP & mAP & minADE & minFDE & Miss & Overlap & Accel. & Jerk \\
+Model & $\lambda$ & Steps & minADE & minFDE & Acceleration & Jerk \\
 \midrule
-Baseline & 0 & -- & -- & -- & -- & -- & -- & -- & -- & -- \\
-Smoothness & 0.05 & -- & -- & -- & -- & -- & -- & -- & -- & -- \\
+Baseline & 0 & 500 & 22.99 & 46.80 & 15.65 & 275.20 \\
+Smoothness & 0.05 & 500 & 22.52 & 45.86 & 10.49 & 183.22 \\
+Relative change & & & $-2.04\%$ & $-2.01\%$ & $-32.97\%$ & $-33.42\%$ \\
 \bottomrule
 \end{tabular}
 \end{table*}
 
+\paragraph{Results.}
+Regularization reduced mean acceleration magnitude by 32.97\% and mean jerk
+magnitude by 33.42\%. Native minADE and minFDE decreased by 0.47~m and 0.94~m,
+respectively. Smoother forecasts retained accuracy in this paired run, with
+small reductions in both displacement errors.
+
 \paragraph{Limitations and future work.}
 A single short run per setting limits conclusions about convergence and
-training-seed variability. A capped validation set also limits precision.
+training-seed variability. Absolute displacement errors remained high at
+500 steps, and the capped validation set limits precision. Both arms resumed
+mid-epoch after GPU memory exhaustion using social attention activation
+checkpointing. Resumption can alter the sequence of training batches.
 Acceleration and jerk metrics reflect both forecast jitter and genuine changes
 in motion such as braking or turning, so they are interpreted alongside
 forecasting accuracy. Future evaluation can extend the training budget, repeat
 the paired comparison across seeds and vary the regularization weight.
+Waymo-style soft mAP, mAP, miss rate and overlap rate await validation scoring.
 Generalization to the official Waymo test set remains unmeasured.

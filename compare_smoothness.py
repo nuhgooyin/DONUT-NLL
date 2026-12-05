@@ -1,4 +1,4 @@
-"""Compare the matched baseline and regularized Waymo validation exports."""
+"""Compare matched Waymo validation exports for the smoothness experiments."""
 
 import argparse
 import csv
@@ -10,11 +10,12 @@ from pathlib import Path
 
 
 ARMS = {'baseline': 0.0, 'smoothness': 0.05}
+SWEEP_ARMS = {'smoothness-0.01': 0.01, 'smoothness-0.10': 0.10}
 
 
-def matching_runs(validation_dir, expected_steps):
+def matching_runs(arm_locations, expected_steps):
     runs = {}
-    for name, weight in ARMS.items():
+    for name, (weight, validation_dir) in arm_locations.items():
         path = validation_dir / f'{name}-val.metrics.json'
         with path.open(encoding='utf-8') as handle:
             run = json.load(handle)
@@ -26,21 +27,20 @@ def matching_runs(validation_dir, expected_steps):
             raise ValueError(f'No evaluation targets in {path}')
         runs[name] = run
 
-    baseline, smoothness = runs.values()
-    for field in ('evaluation', 'coverage', 'training_steps'):
-        if baseline[field] != smoothness[field]:
-            raise ValueError(f'Run metadata differs for {field}')
+    baseline = runs['baseline']
+    for name, run in runs.items():
+        for field in ('evaluation', 'coverage', 'training_steps', 'training'):
+            if baseline[field] != run[field]:
+                raise ValueError(f'{name} differs from the baseline in {field}')
     steps = baseline['training_steps']
     if not isinstance(steps, int) or steps <= 0:
-        raise ValueError('Both checkpoints must record the actual optimizer step')
+        raise ValueError('Checkpoints must record the actual optimizer step')
     if expected_steps is not None and steps != expected_steps:
         raise ValueError(f'Expected {expected_steps} optimizer steps, found {steps}')
-    if baseline['training'] != smoothness['training']:
-        raise ValueError('Matched runs must share the recorded training configuration')
     return runs
 
 
-def score_waymo(runs, validation_dir, tradie_dir, gt_path):
+def score_waymo(runs, arm_locations, tradie_dir, gt_path):
     tradie_dir = tradie_dir.resolve()
     if not (tradie_dir / 'eval_waymo.py').is_file():
         raise FileNotFoundError(f'Could not find eval_waymo.py in {tradie_dir}')
@@ -56,7 +56,7 @@ def score_waymo(runs, validation_dir, tradie_dir, gt_path):
     for name, run in runs.items():
         if not run['prediction_file']:
             raise ValueError(f'{name} is missing its Waymo prediction export')
-        prediction_path = validation_dir / Path(run['prediction_file']).name
+        prediction_path = arm_locations[name][1] / Path(run['prediction_file']).name
         with prediction_path.open('rb') as handle:
             predictions = pickle.load(handle)
         targets = {scene: set(agents) for scene, agents in predictions.items()}
@@ -83,6 +83,9 @@ def score_waymo(runs, validation_dir, tradie_dir, gt_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('validation_dir', type=Path)
+    parser.add_argument('--reference_dir', type=Path,
+                        help='Include the 0.01 and 0.10 sweep exports from validation_dir and use '
+                             'the existing 0 and 0.05 exports from this directory.')
     parser.add_argument('--expected_steps', type=int)
     parser.add_argument('--tradie_dir', type=Path, help='TraDiE-policies checkout for native mode scoring.')
     parser.add_argument('--gt_path', type=Path, help='Trusted TraDiE Waymo validation ground-truth pickle.')
@@ -91,13 +94,19 @@ def main():
         parser.error('--tradie_dir and --gt_path must be supplied together')
 
     validation_dir = args.validation_dir
-    runs = matching_runs(validation_dir, args.expected_steps)
+    reference_dir = args.reference_dir or validation_dir
+    if args.reference_dir is not None and reference_dir.resolve() == validation_dir.resolve():
+        parser.error('The sweep validation and reference directories must be different')
+    arm_locations = {name: (weight, reference_dir) for name, weight in ARMS.items()}
+    if args.reference_dir is not None:
+        arm_locations.update({name: (weight, validation_dir) for name, weight in SWEEP_ARMS.items()})
+    runs = matching_runs(arm_locations, args.expected_steps)
     waymo_metrics, scorer_revision = ({}, None)
     if args.tradie_dir is not None:
-        waymo_metrics, scorer_revision = score_waymo(runs, validation_dir, args.tradie_dir, args.gt_path)
+        waymo_metrics, scorer_revision = score_waymo(runs, arm_locations, args.tradie_dir, args.gt_path)
 
     rows = []
-    for name, run in runs.items():
+    for name, run in sorted(runs.items(), key=lambda item: item[1]['lambda_smooth']):
         rows.append({
             'model': name,
             'lambda_smooth': run['lambda_smooth'],
@@ -108,6 +117,13 @@ def main():
             **{f'waymo_{metric}': value for metric, value in waymo_metrics.get(name, {}).items()},
         })
     metrics = rows[0].keys() - {'model', 'lambda_smooth', 'training_steps', 'validation_scenes', 'target_agents'}
+    changes = {
+        row['model']: {
+            key: row[key] - rows[0][key]
+            for key in sorted(metrics) if rows[0][key] is not None and row[key] is not None
+        }
+        for row in rows[1:]
+    }
     comparison = {
         'status': 'measured',
         'evaluation': runs['baseline']['evaluation'],
@@ -117,11 +133,11 @@ def main():
         'tradie_scorer_revision': scorer_revision,
         'ground_truth_path': str(args.gt_path) if args.gt_path is not None else None,
         'models': rows,
-        'smoothness_minus_baseline': {
-            key: rows[1][key] - rows[0][key]
-            for key in sorted(metrics) if rows[0][key] is not None and rows[1][key] is not None
-        },
+        'smoothness_minus_baseline': changes['smoothness'],
     }
+    if args.reference_dir is not None:
+        comparison['reference_validation_dir'] = str(reference_dir.resolve())
+        comparison['delta_vs_baseline'] = changes
     with (validation_dir / 'comparison.json').open('w', encoding='utf-8') as handle:
         json.dump(comparison, handle, indent=2, allow_nan=False)
         handle.write('\n')

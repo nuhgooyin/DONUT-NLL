@@ -9,12 +9,14 @@ set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:?Submit from the repository root}"
 
 data_root=${1:?Usage: sbatch [options] slurm/smoothness_train.sh DATA_ROOT RUN_DIR [MAX_STEPS]}
-run_dir=${2:?Pass a unique run directory shared by both arms}
+run_dir=${2:?Pass a unique run directory shared by the array tasks}
 max_steps=${3:-500}
-case "${SLURM_ARRAY_TASK_ID:?Submit array tasks 0 and 1}" in
+case "${SLURM_ARRAY_TASK_ID:?Submit as a Slurm array}" in
     0) name=baseline; lambda_smooth=0 ;;
     1) name=smoothness; lambda_smooth=0.05 ;;
-    *) echo 'Expected array task 0 or 1' >&2; exit 2 ;;
+    2) name=smoothness-0.01; lambda_smooth=0.01 ;;
+    3) name=smoothness-0.10; lambda_smooth=0.10 ;;
+    *) echo 'Expected array task 0, 1, 2 or 3' >&2; exit 2 ;;
 esac
 
 [[ -d "$data_root/waymo/processed/train" && -d "$data_root/waymo/processed/val" ]] || {

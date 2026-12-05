@@ -4,7 +4,7 @@
 
 Does a smoothness penalty reduce acceleration and jerk in predicted trajectories while preserving forecasting accuracy? We compare the original DONUT-NLL loss with the same architecture and a smoothness weight of 0.05. Both arms use the same training provenance and validation scenes.
 
-**Matched Waymo results pending.** Killarney baseline task `8522948_0` failed with CUDA out of memory after 28:59 and left a periodic checkpoint. Smoothness task `8522948_1` was still running in the last reported status. The cluster inventory also found a 20-step smoke checkpoint and the team's released 228,300-step model. The team experiment log reports that the released model reached soft mAP 0.5090, mAP 0.5060 and miss rate 0.0888 with the window policy, and minFDE 1.0087 m with the distance policy. These are historical benchmarks. See [the progress log](SMOOTHNESS_PROGRESS.md) and [machine-readable status](SMOOTHNESS_RESULTS.json).
+**Matched native Waymo validation completed on Killarney.** Both arms finished at 500 optimizer steps and predicted the same 4,358 targets in 1,000 validation scenes. The run was interrupted by GPU memory exhaustion and both arms resumed from periodic checkpoints with social attention activation checkpointing. See [the progress log](SMOOTHNESS_PROGRESS.md) and [machine-readable results](SMOOTHNESS_RESULTS.json).
 
 ## Method
 
@@ -77,7 +77,7 @@ The job arrays map task `0` to the baseline and task `1` to smoothness. They wri
 
 The baseline log shows GPU memory exhaustion in the refiner's social attention and a 104 MiB `last.ckpt` exists. The updated training wrapper defaults to `--checkpoint_social`, which recomputes social attention activations during the backward pass to reduce memory. The flag preserves the model parameters, loss, batch size and optimizer budget. The team runbook records this technique for crowded Waymo scenes. Treat a mid-epoch resume as a limitation because it can alter the sequence of training batches.
 
-Push the recovery patch from the local checkout, then pull it on Killarney. Use the original run directory and checkpoint to resume task `0`.
+Use the original run directory and checkpoint to resume. Both retries have already completed. The command below records how they were submitted and restores the environment for validation.
 
 ```bash
 cd "$HOME/scratch/DONUT-NLL"
@@ -95,20 +95,21 @@ resume_arm() {
     --output="$RUN_DIR/logs/resume-%A_%a.out" slurm/smoothness_train.sh "$DATA_ROOT" "$RUN_DIR" 500
 }
 
-base_retry=$(resume_arm 0)
-printf 'Baseline retry %s\n' "$base_retry"
-sacct -X -j "${base_retry%%;*},8522948" --format=JobID,State,Elapsed,ExitCode
+sacct -X -j 8524746,8524878 --format=JobID,State,Elapsed,ExitCode
 ```
 
-Keep the original smoothness task `8522948_1` if it succeeds. If it also fails with an OOM and has a periodic checkpoint at `$RUN_DIR/ckpts/smoothness/last.ckpt`, submit `smooth_train=$(resume_arm 1)` in the same shell and use that job ID below. Check that each resumed job restores the checkpoint and writes the final checkpoint at step 500. Once both training jobs succeed, replace the validation array that depended on the failed baseline.
+Check that each recovery job wrote its final checkpoint at step 500. Then submit replacement validation directly, since both recovery jobs completed.
 
 ```bash
-# Use the retry job ID here if smoothness also had to resume.
-smooth_train=${smooth_train:-8522948_1}
-val=$(sbatch --parsable --job-name="${RUN_NAME}-val-retry" --account="$ACCOUNT" \
-  --gpus-per-node=h100:1 --mem=64G --dependency="afterok:${base_retry%%;*}:${smooth_train%%;*}" \
-  --output="$RUN_DIR/logs/val-%A_%a.out" slurm/smoothness_validate.sh "$DATA_ROOT" "$RUN_DIR" 1000)
-printf 'Replacement validation %s\n' "$val"
+if grep -F 'at optimizer step 500' "$RUN_DIR/logs/resume-8524746_0.out" &&
+   grep -F 'at optimizer step 500' "$RUN_DIR/logs/resume-8524878_1.out"; then
+  val=$(sbatch --parsable --job-name="${RUN_NAME}-val-retry" --account="$ACCOUNT" \
+    --gpus-per-node=h100:1 --mem=64G --output="$RUN_DIR/logs/val-%A_%a.out" \
+    slurm/smoothness_validate.sh "$DATA_ROOT" "$RUN_DIR" 1000)
+  printf 'Replacement validation %s\n' "$val"
+else
+  printf 'Check the final optimizer step in both resume logs before submitting validation.\n'
+fi
 ```
 
 ### Check that the model works
@@ -135,26 +136,28 @@ TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 srun --account="$ACCOUNT" --gpus-per-node=h10
 cat "$CHECK_DIR/existing-model-check-val.metrics.json"
 ```
 
-After both validation jobs succeed, write the paired native metrics and deltas. Use the scoring job below instead if both the TraDiE checkout and the ground-truth pickle are ready.
+After both validation jobs succeed, write the paired native metrics and deltas. The scoring job below also includes these metrics when the TraDiE checkout and ground-truth pickle are ready.
 
 ```bash
 module load StdEnv/2023 python/3.11 scipy-stack
 "$PYTHON_BIN" compare_smoothness.py "$RUN_DIR/validation" --expected_steps "$STEPS"
 ```
 
-For all six Waymo-style metrics, use the shared ground-truth pickle and the team-pinned [TraDiE-policies checkout](https://github.com/MKnoche/TraDiE-policies/tree/74493c38338efe37491c95d073334169d0521216). If either path differs on Killarney, locate it through the team runbook. Scoring runs on a compute node.
+For all six Waymo-style metrics, use the shared ground-truth pickle and the team-pinned TraDiE-policies checkout. Submit this after both validation tasks complete. If either path differs on Killarney, locate it through the team runbook. Scoring runs on a compute node. [Pinned TraDiE-policies checkout](https://github.com/MKnoche/TraDiE-policies/tree/74493c38338efe37491c95d073334169d0521216)
 
 ```bash
 TRADIE_DIR="$HOME/scratch/TraDiE-policies"
 GT_PATH="$HOME/scratch/DONUT-NLL-og/samples/gt_val.pkl"
-test "$(git -C "$TRADIE_DIR" rev-parse HEAD)" = 74493c38338efe37491c95d073334169d0521216 && test -s "$GT_PATH" || exit 1
-
-score=$(sbatch --parsable --job-name="${RUN_NAME}-score" --account="$ACCOUNT" --gpus-per-node=l40s:1 \
-  --mem=64G --dependency="afterok:${val%%;*}" --output="$RUN_DIR/logs/score-%j.out" \
-  slurm/smoothness_score.sh "$RUN_DIR/validation" "$STEPS" \
-  --tradie_dir "$TRADIE_DIR" --gt_path "$GT_PATH")
-printf 'Scoring %s\n' "$score"
-sacct -j "${train%%;*},${val%%;*},${score%%;*}" -X --format=JobID,State,Elapsed,ExitCode
+if test "$(git -C "$TRADIE_DIR" rev-parse HEAD)" = 74493c38338efe37491c95d073334169d0521216 &&
+   test -s "$GT_PATH"; then
+  score=$(sbatch --parsable --job-name="${RUN_DIR##*/}-score" --account="$ACCOUNT" --gpus-per-node=l40s:1 \
+    --mem=64G --output="$RUN_DIR/logs/score-%j.out" \
+    slurm/smoothness_score.sh "$RUN_DIR/validation" "${STEPS:-500}" \
+    --tradie_dir "$TRADIE_DIR" --gt_path "$GT_PATH")
+  printf 'Scoring %s\n' "$score"
+else
+  printf 'Check the TraDiE checkout revision and the ground-truth path.\n'
+fi
 ```
 
 `validation/comparison.json` stores evaluation coverage, checkpoints, scorer revision and signed deltas. `validation/comparison.csv` has one row per arm. Copy those small files back after review and update the status and table below. Keep prediction pickles, run logs and checkpoints on the cluster.
@@ -168,13 +171,100 @@ python "$TRADIE_DIR/prepare_waymo_gt.py" \
 
 ## Results and interpretation
 
-| Model | λ | Measured steps | Soft mAP | mAP | minADE (m) | minFDE (m) | Miss rate | Overlap rate | Accel. (m/s²) | Jerk (m/s³) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Baseline | 0 | Pending | — | — | — | — | — | — | — | — |
-| Smoothness | 0.05 | Pending | — | — | — | — | — | — | — | — |
+Both models used seed 0, an effective batch size of 64, and 500 optimizer steps. Native 10 Hz validation used the same 1,000 scenes and 4,358 target agents. Relative changes compare smoothness with the baseline.
 
-Report the paired change in jerk and acceleration alongside the change in both accuracy and miss rate. Smoother paths can lose legitimate braking or turning, so a reduction in either motion metric must be interpreted with forecasting performance. With one seed and a short budget, the comparison estimates behavior for that particular training regime. A validation subset adds sampling uncertainty. Future work includes longer matched runs, repeated seeds and a small weight sweep. Generalization to the official Waymo test set remains unmeasured. [LaTeX draft for Prism](SMOOTHNESS_REPORT.tex)
+| Model | λ | Steps | Native minADE (m) | Native minFDE (m) | Mean acceleration (m/s²) | Mean jerk (m/s³) |
+|---|---:|---:|---:|---:|---:|---:|
+| Baseline | 0 | 500 | 22.99 | 46.80 | 15.65 | 275.20 |
+| Smoothness | 0.05 | 500 | 22.52 | 45.86 | 10.49 | 183.22 |
+| Relative change | | | −2.04% | −2.01% | −32.97% | −33.42% |
+
+The regularized model produced lower acceleration and jerk magnitudes, with small reductions in both displacement errors. This suggests that the smoother forecasts preserved accuracy in this pair. Absolute displacement errors remained high at 500 steps. One seed, a short training budget, and a capped validation set limit the result to a preliminary comparison. Both arms resumed mid-epoch, which can alter batch order on resumption. Lower acceleration and jerk can also reflect suppression of legitimate braking or turning. Longer training and repeated seeds would help establish whether the result generalizes. Waymo-style soft mAP, mAP, miss rate and overlap rate await scoring. Generalization to the official Waymo test set remains unmeasured. [LaTeX draft for Prism](SMOOTHNESS_REPORT.tex)
+
+## Run the 0.01 and 0.10 sweep on Killarney
+
+This follow-up tests whether a lighter penalty (`0.01`) can retain some of the smoothness benefit and whether a stronger penalty (`0.10`) causes an accuracy trade-off. Train each new arm from scratch for 500 optimizer steps, with the same seed 0, processed Waymo data, architecture, four H100s, and effective batch size 64 as the original pair. Use social attention activation checkpointing from the start to avoid the earlier peak memory issue. Validate on the same first 1,000 sorted scenes. Reuse the existing `0` and `0.05` exports. Those two arms resumed mid-epoch after GPU memory exhaustion, so batch exposure order may differ across the four runs.
+
+| Slurm task | Weight | Checkpoint directory under the sweep run |
+|---:|---:|---|
+| 2 | 0.01 | `ckpts/smoothness-0.01/` |
+| 3 | 0.10 | `ckpts/smoothness-0.10/` |
+
+Use jerk as the main smoothness metric and acceleration as a check. Prefer a smoother arm whose native minADE and minFDE both match or improve on the baseline. Compare the observed accuracy and smoothness changes against `0.05` before choosing a weight for a longer run. One seed and a short budget make this an exploratory comparison.
+
+### 1. Push the sweep changes and pull them on Killarney
+
+Run these commands in the local checkout.
+
+```text
+git add -- compare_smoothness.py slurm/smoothness_train.sh slurm/smoothness_validate.sh SMOOTHNESS_EXPERIMENT.md SMOOTHNESS_PROGRESS.md SMOOTHNESS_REPORT.tex SMOOTHNESS_RESULTS.json
+git diff --cached --check
+git commit -m "Add Waymo smoothness weight sweep"
+git push origin Andrew_Smoothness
+```
+
+Then run on Killarney. The preflight checks that both original exports are available before allocating GPUs for the sweep.
+
+```bash
+cd "$HOME/scratch/DONUT-NLL"
+git pull --ff-only origin Andrew_Smoothness
+export DATA_ROOT="$HOME/scratch/DONUT-NLL-og/data"
+export PYTHON_BIN="$PWD/.venv/bin/python"
+export ACCOUNT=aip-ajbonner
+export BATCH_SIZE=2 ACC_BATCH_SIZE=64 SEED=0 NUM_WORKERS=4
+export EVAL_BATCH_SIZE=2 EVAL_SEED=0 CHECKPOINT_SOCIAL=1 CHECKPOINT_INTERVAL=50 RESUME=0
+unset INIT_CHECKPOINT VALIDATION_DIR
+REFERENCE_RUN_DIR="$HOME/scratch/DONUT-NLL-smoothness-v2-results/smoothness-pair-v2-20261204-202408-AcjlUf"
+SWEEP_OUTPUT_ROOT="$HOME/scratch/DONUT-NLL-smoothness-sweep-results"
+
+if test -x "$PYTHON_BIN" && test -d "$DATA_ROOT/waymo/processed/train" &&
+   test -d "$DATA_ROOT/waymo/processed/val" &&
+   test -s "$REFERENCE_RUN_DIR/validation/baseline-val.metrics.json" &&
+   test -s "$REFERENCE_RUN_DIR/validation/smoothness-val.metrics.json"; then
+  mkdir -p "$SWEEP_OUTPUT_ROOT" &&
+  SWEEP_RUN_DIR=$(mktemp -d "$SWEEP_OUTPUT_ROOT/smoothness-sweep-v3-$(date +%Y%m%d-%H%M%S)-XXXXXX") &&
+  mkdir -p "$SWEEP_RUN_DIR/logs" && printf 'Sweep output %s\n' "$SWEEP_RUN_DIR"
+else
+  printf 'Check the Python, Waymo data, and reference validation paths.\n'
+fi
+```
+
+### 2. Submit training and validation
+
+Run this after the preflight prints the new output directory. Save the directory and job IDs. Each training task has three hours. Budget about 60–90 minutes of training time per arm and about 10 minutes of validation per arm, plus queue time. The two tasks can overlap when resources are available.
+
+```bash
+if test -n "${SWEEP_RUN_DIR:-}" && test -d "$SWEEP_RUN_DIR/logs"; then
+  sweep_train=$(sbatch --parsable --array=2-3 --job-name="${SWEEP_RUN_DIR##*/}-train" \
+    --account="$ACCOUNT" --gpus-per-node=h100:4 --ntasks-per-node=4 --mem=128G \
+    --output="$SWEEP_RUN_DIR/logs/train-%A_%a.out" \
+    slurm/smoothness_train.sh "$DATA_ROOT" "$SWEEP_RUN_DIR" 500) &&
+  printf 'Sweep training %s\n' "$sweep_train" &&
+  sweep_val=$(sbatch --parsable --array=2-3 --job-name="${SWEEP_RUN_DIR##*/}-val" \
+    --account="$ACCOUNT" --gpus-per-node=h100:1 --mem=64G \
+    --dependency="afterok:${sweep_train%%;*}" --output="$SWEEP_RUN_DIR/logs/val-%A_%a.out" \
+    slurm/smoothness_validate.sh "$DATA_ROOT" "$SWEEP_RUN_DIR" 1000) &&
+  printf 'Sweep validation %s\n' "$sweep_val"
+fi
+```
+
+### 3. Check completion and compare all four weights
+
+```bash
+squeue -r -j "${sweep_train%%;*},${sweep_val%%;*}" -o '%.18i %.10T %.12M %.12L %R'
+sacct -X -j "${sweep_train%%;*},${sweep_val%%;*}" --format=JobID,State,Elapsed,ExitCode
+```
+
+After both validation tasks succeed, run the comparison. It verifies optimizer steps, training configuration, validation settings and scene coverage across all four arms. It saves its output in the new sweep directory.
+
+```bash
+"$PYTHON_BIN" compare_smoothness.py "$SWEEP_RUN_DIR/validation" \
+  --reference_dir "$REFERENCE_RUN_DIR/validation" --expected_steps 500
+cat "$SWEEP_RUN_DIR/validation/comparison.csv"
+```
+
+If task `2` or `3` times out and has a nonempty `last.ckpt`, resubmit that task with the original `SWEEP_RUN_DIR`, `--array=2` or `--array=3`, and `RESUME=1 sbatch` in the training command. Once both training tasks have succeeded, submit the two validation tasks again without the dependency on the original failed array. To score all four weights with TraDiE, use the earlier scoring command with `"$SWEEP_RUN_DIR/validation"` as the input and add `--reference_dir "$REFERENCE_RUN_DIR/validation"`.
 
 ## AI usage disclosure
 
-I used OpenAI Codex to audit training, evaluation and Git history, identify loss masking and auxiliary horizon bugs, diagnose a CUDA out-of-memory failure, add social attention activation checkpointing, revise checkpoint and Waymo transform code, implement validation metrics and paired scoring, draft the SLURM scripts, run local verification, and prepare reproduction and report material. The validation table remains pending cluster execution. This disclosure covers the December 4, 2026 assistance.
+I used OpenAI Codex to audit training, evaluation and Git history, identify loss masking and auxiliary horizon bugs, diagnose a CUDA out-of-memory failure, add social attention activation checkpointing, revise checkpoint and Waymo transform code, implement validation metrics and paired scoring, draft the SLURM scripts, run local verification, and summarize the validation results from my Killarney runs. Codex also helped draft reproduction and report material. This disclosure covers the December 4, 2026 assistance.

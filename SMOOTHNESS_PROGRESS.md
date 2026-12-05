@@ -18,19 +18,26 @@ Updated 2026-12-04. Branch `Andrew_Smoothness`, starting at `f5281a2` with a cle
 - [x] Add native validation acceleration, jerk, minADE/minFDE and exports for the team's Waymo-style scorer.
 - [x] Prepare matched `lambda_smooth=0` and `0.05` Killarney jobs and exact commands in [SMOOTHNESS_EXPERIMENT.md](SMOOTHNESS_EXPERIMENT.md).
 - [x] Run feasible local verification. `python -X utf8 test_smooth_loss.py` passed all 6 standalone checks and skipped Lightning integration. Tensor checks on the actual objective passed parity, invalid-window, gradient and auxiliary alignment cases. Python compilation, Bash syntax, mocked Slurm argument dispatch, an analytic acceleration/jerk test and synthetic sampling/export passed. The paired comparison test verified CSV/JSON deltas, scorer dispatch, overlap-context preservation and mismatched-coverage rejection.
-- [x] Save the protocol, pending JSON and the LaTeX equations, table and draft paragraphs. Section B integration, true distributed training, checkpoint loading on Killarney and validation scoring remain unverified with real data.
+- [x] Save the protocol, LaTeX equations, table and draft paragraphs. The paired Killarney runs verified four-GPU training, checkpoint restoration and native validation exports. TraDiE scoring remains pending.
 - [x] Check ignore rules for datasets, checkpoints, run artifacts, environments and credentials. Existing tracked hparams remain historical evidence. GitHub main's changes and the individual contribution have disjoint file paths.
 - [x] Stage, commit and push the source and initial documentation. Local `Andrew_Smoothness` and `origin/Andrew_Smoothness` both showed `61695a9` before the queue update.
 - [x] Submit the matched training and validation arrays from Killarney. The user supplied the job IDs and initial queue state below.
-- [ ] Check the completed arms, actual steps and elapsed time. Score both validation exports and add measured CSV/JSON and report results.
+- [x] Verify both arms saved at step 500 and both native validation tasks completed. Generate paired comparison CSV and JSON on Killarney.
+- [x] Record measured native validation results in the experiment summary, results JSON and Prism draft.
+- [x] Prepare a `0.01` and `0.10` strength sweep and a four-weight comparison that reuses the existing exports.
+- [ ] Submit the two new sweep arms and their validation array on Killarney. Record job IDs and results.
+- [ ] Run TraDiE scoring for Waymo-style metrics if the validation ground truth is available.
+- [ ] Push the measured results and report updates to `Andrew_Smoothness`.
 
 ## Experiment status
 
-The user submitted the 500-step paired run on Killarney on December 4, 2026. The plan uses effective batch 64, seed 0, four H100s per training arm and 1,000 common validation scenes. The user-provided `sacct` record shows baseline `8522948_0` failed after 28:59 with exit code `9:0`. Rank 0 hit CUDA OOM in the refiner's social attention on a 79.18 GiB GPU while allocating another 136 MiB. The progress bar reached 2,000 microbatches, approximately 250 optimizer steps at accumulation 8. A 104 MiB `ckpts/baseline/last.ckpt` exists. Its saved step will be confirmed on resume. Smoothness `8522948_1` was last reported running. Validation `8522949` depends on the failed original array and must be replaced after training recovery.
+The user submitted the 500-step paired run on Killarney on December 4, 2026. The plan uses effective batch 64, seed 0, four H100s per training arm and 1,000 common validation scenes. Baseline `8522948_0` failed after 28:59 with exit code `9:0`. Rank 0 hit CUDA OOM in the refiner's social attention on a 79.18 GiB GPU while allocating another 136 MiB. The progress bar reached 2,000 microbatches, approximately 250 optimizer steps at accumulation 8. Smoothness task `8522948_1` failed after 29:00 with CUDA OOM while allocating another 406 MiB. Both arms left 104 MiB `last.ckpt` files. The restored optimizer steps still need confirmation. Validation `8522949` depends on the failed original array and needs replacement.
+
+The user pulled recovery commit `464f1dc` on Killarney and resumed both arms with activation checkpointing. Slurm reported baseline retry `8524746_0` as `COMPLETED 0:0` after 34:47 and smoothness retry `8524878_1` as `COMPLETED 0:0` after 34:25. Both logs confirmed that `last.ckpt` was saved at optimizer step 500. Baseline validation `8526880_0` and smoothness validation `8526880_1` completed with `0:0` after 9:34 and 9:48 respectively. The comparison command accepted their matching metadata and wrote `validation/comparison.json` and `validation/comparison.csv` in the run directory. The user supplied the CSV with native minADE, minFDE, acceleration and jerk for 4,358 targets in 1,000 scenes. Exact values and deltas are in [SMOOTHNESS_RESULTS.json](SMOOTHNESS_RESULTS.json). Compared with baseline, the smoothness arm reduced mean acceleration by 32.97% and jerk by 33.42%. Both native displacement metrics improved by about 2% in this one-seed, 500-step comparison.
 
 Added `--checkpoint_social` to the model and enabled it by default in the paired training wrapper. This follows the team runbook's memory fix and keeps model parameters, batch sizes and optimizer configuration compatible with the existing checkpoint. A CPU fixture running the decoder checkpoint branch matched outputs and gradients exactly with dropout, loaded the original state dict strictly and passed inference. Python compilation, Bash parsing and a mocked resume dispatch passed. Killarney GPU recovery remains unverified. The [recovery commands](SMOOTHNESS_EXPERIMENT.md#resume-after-the-baseline-gpu-oom) resume the baseline and attach a fresh validation array. A one-arm mid-epoch resume can change batch exposure order, so record it when interpreting the comparison.
 
-Push the recovery patch from the local checkout before running the Killarney commands.
+The recovery patch was pushed as `464f1dc` using the following file set.
 
 ```text
 git add -- modules/donut_net.py predictors/donut_nll.py slurm/smoothness_train.sh SMOOTHNESS_EXPERIMENT.md SMOOTHNESS_PROGRESS.md SMOOTHNESS_RESULTS.json
@@ -45,6 +52,10 @@ git push origin Andrew_Smoothness
 - Previous artifacts confirmed by the Killarney inventory: `DONUT-NLL/ckpts/donut-smoke-test/epoch=0-step=20.ckpt` and `DONUT-NLL-og/ckpts/donut-nll/epoch=29-step=228300.ckpt`. These are the smoke checkpoint and released baseline. Their budgets differ from the paired run. Prior `donut-v1` job `7126381` was `FAILED` with exit code `9:0` after 1:06:47. The cause is unverified.
 
 Both Slurm scripts request three hours of runtime per array task. The training script saves a periodic checkpoint every 50 optimizer steps. The comparison CLI verifies optimizer steps and validation coverage and writes `comparison.json` and `comparison.csv` in the validation directory. The optional local TraDiE scorer revision is `74493c38338efe37491c95d073334169d0521216`. Update [SMOOTHNESS_RESULTS.json](SMOOTHNESS_RESULTS.json), the [experiment summary](SMOOTHNESS_EXPERIMENT.md) and the [Prism draft](SMOOTHNESS_REPORT.tex) with actual measurements after both arms finish.
+
+### Strength sweep status
+
+Prepared December 5, 2026. New array tasks `2` (`0.01`) and `3` (`0.10`) train from scratch to 500 optimizer steps at seed 0 and effective batch size 64, using four H100s per arm and social attention activation checkpointing. Validation uses the original 1,000-scene subset. The sweep writes to a fresh `~/scratch/DONUT-NLL-smoothness-sweep-results/smoothness-sweep-v3-*` directory. Compare with `compare_smoothness.py SWEEP_VALIDATION_DIR --reference_dir ORIGINAL_VALIDATION_DIR --expected_steps 500`, which retains the original exports. Local Bash and Python checks passed, including all four mocked Slurm tasks, both comparison modes, scorer paths and rejection of mismatched validation coverage. The `0` and `0.05` arms resumed mid-epoch. Treat the comparison as exploratory because the sequence of batch exposures may differ. The sweep is pending submission, so there are no job IDs or measurements yet. [Submission and comparison commands](SMOOTHNESS_EXPERIMENT.md#run-the-001-and-010-sweep-on-killarney)
 
 ### Monitor the submitted run
 
@@ -83,5 +94,14 @@ Run from the repository root after reviewing `git status` and the diff.
 git add -- .gitattributes .gitignore predictors/donut_nll.py train_donut_nll.py test_smooth_loss.py transforms/waymo_transform.py sample_donut_nll.py waymo_validation_metrics.py compare_smoothness.py slurm/smoothness_train.sh slurm/smoothness_validate.sh slurm/smoothness_score.sh SMOOTHNESS_PROGRESS.md SMOOTHNESS_EXPERIMENT.md SMOOTHNESS_RESULTS.json SMOOTHNESS_REPORT.tex
 git diff --cached --check
 git commit -m "Finish DONUT-NLL smoothness validation pipeline"
+git push origin Andrew_Smoothness
+```
+
+The code and recovery changes are already on `Andrew_Smoothness`. To push the measured results and report updates from the local checkout:
+
+```text
+git add -- SMOOTHNESS_EXPERIMENT.md SMOOTHNESS_PROGRESS.md SMOOTHNESS_REPORT.tex SMOOTHNESS_RESULTS.json
+git diff --cached --check
+git commit -m "Record paired Waymo smoothness validation results"
 git push origin Andrew_Smoothness
 ```

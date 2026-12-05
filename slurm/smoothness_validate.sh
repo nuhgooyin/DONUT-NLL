@@ -13,10 +13,12 @@ data_root=${1:?Usage: sbatch [options] slurm/smoothness_validate.sh DATA_ROOT RU
 run_dir=${2:?Pass the run directory from training}
 max_scenes=${3:-1000}
 validation_dir=${VALIDATION_DIR:-$run_dir/validation}
-case "${SLURM_ARRAY_TASK_ID:?Submit array tasks 0 and 1}" in
+case "${SLURM_ARRAY_TASK_ID:?Submit as a Slurm array}" in
     0) name=baseline ;;
     1) name=smoothness ;;
-    *) echo 'Expected array task 0 or 1' >&2; exit 2 ;;
+    2) name=smoothness-0.01 ;;
+    3) name=smoothness-0.10 ;;
+    *) echo 'Expected array task 0, 1, 2 or 3' >&2; exit 2 ;;
 esac
 
 checkpoint="$run_dir/ckpts/$name/last.ckpt"
