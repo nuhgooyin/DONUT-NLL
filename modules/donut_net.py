@@ -25,7 +25,8 @@ class DonutNet(nn.Module):
     def __init__(
             self, hidden_dim, t_per_tok, type_count, pos_params_per_dim,
             over_predict, has_feature_input, has_feature_output,
-            order, repetitions, radius_r, radius_s, edge_limit, mode_config):
+            order, repetitions, radius_r, radius_s, edge_limit, mode_config,
+            checkpoint_social=False):
         super().__init__()
         self.edge_limit = edge_limit
         if any([c not in 'trsm' for c in order]):
@@ -49,7 +50,7 @@ class DonutNet(nn.Module):
                         hidden_dim))
                 elif c == 's':
                     attentions.append(SocialAttention(
-                        hidden_dim))
+                        hidden_dim, checkpoint=checkpoint_social))
                 elif c == 'm':
                     attentions.append(ModeAttention(
                         hidden_dim, **mode_config))

@@ -73,6 +73,9 @@ class DonutNLL(pl.LightningModule):
             Weight decay used for regularized parameters.
         decay_epochs:
             Number of epochs used by the learning-rate decay schedule.
+        checkpoint_social:
+            If ``True``, use activation checkpointing in every ``SocialAttention`` layer:
+            per-edge activations are recomputed during backward instead of stored.
     """
 
     def __init__(
@@ -98,6 +101,7 @@ class DonutNLL(pl.LightningModule):
         lr,
         weight_decay,
         decay_epochs,
+        checkpoint_social=False,
         **_,
     ):
         super().__init__()
@@ -112,6 +116,7 @@ class DonutNLL(pl.LightningModule):
             'radius_r': dec_radius_r,
             'radius_s': dec_radius_s,
             'edge_limit': edge_limit,
+            'checkpoint_social': checkpoint_social,
         }
 
         mode_config = {
@@ -585,4 +590,9 @@ class DonutNLL(pl.LightningModule):
         parser.add_argument('--acc_batch_size', type=int, default=64)
         parser.add_argument('--weight_decay', type=float, default=1e-4)
         parser.add_argument('--decay_epochs', type=int, default=32)
+        parser.add_argument(
+            '--checkpoint_social', action='store_true',
+            help='Recompute SocialAttention activations in backward instead of storing them '
+                 '(activation checkpointing). Saves GPU memory on crowded scenes; same results.',
+        )
         return parent_parser

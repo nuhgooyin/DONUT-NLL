@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import argparse
+import glob
 import os
 import pickle
+import struct
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from functools import partial
@@ -25,7 +27,13 @@ os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
 # improves runtime
 os.environ['OMP_NUM_THREADS'] = '1'
 
-import tensorflow as tf
+try:
+    import tensorflow as tf
+except ImportError:
+    # TensorFlow / waymo-open-dataset have no Apple Silicon wheels; read the
+    # TFRecords directly and use the protos compiled into waymo_protos/.
+    tf = None
+    sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'waymo_protos'))
 import torch
 from tqdm import tqdm
 from waymo_open_dataset.protos import scenario_pb2
@@ -102,7 +110,26 @@ POLYGON_TO_POLYGON_TYPE_IDX = {
 TRAFFIC_SIGNAL_TYPE_IDX = {name: i for i, name in enumerate(TRAFFIC_SIGNAL_TYPES)}
 
 
+def _read_tfrecord(path):
+    # TFRecord layout: uint64 length, uint32 crc, data, uint32 crc
+    with open(path, 'rb') as handle:
+        while True:
+            header = handle.read(12)
+            if not header:
+                return
+            (length,) = struct.unpack('<Q', header[:8])
+            data = handle.read(length)
+            handle.read(4)
+            yield data
+
+
 def extract_scenarios_from_tfrecord(files):
+    if tf is None:
+        for filename in sorted(glob.glob(files)):
+            for bytes_example in _read_tfrecord(filename):
+                yield scenario_pb2.Scenario.FromString(bytes_example)
+        return
+
     filenames = tf.io.matching_files(files)
     dataset = tf.data.TFRecordDataset(filenames, num_parallel_reads=tf.data.AUTOTUNE)
     dataset_iterator = dataset.as_numpy_iterator()
@@ -1002,12 +1029,13 @@ def parse_args():
     parser.add_argument('--processed_dir', type=str, default=None)
     parser.add_argument('--num_workers', type=int, default=None)
     parser.add_argument('--overwrite', action='store_true')
+    parser.add_argument('--splits', nargs='+', default=['train', 'val'])
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
-    for split in ['train', 'val']:
+    for split in args.splits:
         print(f'Preprocessing {split}')
         preprocess(
             root=args.data_root,

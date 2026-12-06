@@ -13,7 +13,8 @@
 # limitations under the License.
 import torch
 import torch.nn as nn
-from torch_cluster import radius
+from torch.utils.checkpoint import checkpoint as activation_checkpoint
+from utils.cluster import radius
 from torch_geometric.utils import dense_to_sparse
 
 from layers.attention_layer import AttentionLayer
@@ -186,8 +187,14 @@ class RoadAttention(nn.Module):
 
 
 class SocialAttention(nn.Module):
-    def __init__(self, hidden_dim):
+    def __init__(self, hidden_dim, checkpoint=False):
         super().__init__()
+
+        # Activation checkpointing: when True (and training with grad enabled), the per-edge
+        # intermediates (Fourier position features, keys/values, attention weights) are not kept
+        # for backward but recomputed from the layer inputs. RNG state is preserved, so dropout
+        # masks are identical in the recomputation.
+        self.checkpoint = checkpoint
 
         rel_dim = 3
 
@@ -200,6 +207,11 @@ class SocialAttention(nn.Module):
         self.apply(weight_init)
 
     def forward(self, x, pos, head, edges):
+        if self.checkpoint and self.training and torch.is_grad_enabled():
+            return activation_checkpoint(self._forward, x, pos, head, edges, use_reentrant=False)
+        return self._forward(x, pos, head, edges)
+
+    def _forward(self, x, pos, head, edges):
         num_agents, num_modes, num_steps, num_channels = x.shape
 
         # order must be TxMxBA for batch to be increasing only

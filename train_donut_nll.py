@@ -11,6 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import os
+
+# must be set before torch is imported; lets ops without an MPS kernel run on CPU
+os.environ.setdefault('PYTORCH_ENABLE_MPS_FALLBACK', '1')
+
 import argparse
 from pathlib import Path
 
@@ -22,6 +27,7 @@ from pytorch_lightning.strategies import DDPStrategy
 
 from datamodules import ArgoverseV2DataModule, WaymoDataModule
 from predictors import DonutNLL
+from utils.mps_compat import apply_mps_workarounds
 
 
 def load_args():
@@ -36,7 +42,10 @@ def load_args():
     parser.add_argument('--num_workers', type=int, default=15)
     parser.add_argument('--devices', type=int, default=1)
     parser.add_argument('--nodes', type=int, default=1)
-    parser.add_argument('--max_epochs', type=int, default=30)
+    parser.add_argument('--max_epochs', type=int, default=None)
+    parser.add_argument('--accelerator', type=str, default='auto')
+    parser.add_argument('--limit_train_batches', type=float, default=None)
+    parser.add_argument('--limit_val_batches', type=float, default=None)
     parser.add_argument('--tqdm_update', type=int, default=1)
     parser.add_argument('--job_id', type=int, default=-1)
 
@@ -48,14 +57,18 @@ def load_args():
 
 if __name__ == '__main__':
     torch.set_float32_matmul_precision('medium')
+    apply_mps_workarounds()
     args = load_args()
 
     args.data_root = Path(args.data_root) / args.dataset
     if args.dataset.startswith('waymo'):
         args.t_hist = 11
         args.t_pred = 80
+        if args.max_epochs is None:
+            args.max_epochs = 30
+
+    if args.max_epochs is None:
         args.max_epochs = 30
-        args.decay_epochs = 32
 
     print(args.name)
 
@@ -89,13 +102,21 @@ if __name__ == '__main__':
 
     progress_bar = TQDMProgressBar(refresh_rate=args.tqdm_update)
 
+    if args.devices * args.nodes > 1:
+        strategy = DDPStrategy(gradient_as_bucket_view=True, find_unused_parameters=True)
+    else:
+        strategy = 'auto'
+
     trainer = pl.Trainer(
+        accelerator=args.accelerator,
         devices=args.devices,
         num_nodes=args.nodes,
-        strategy=DDPStrategy(gradient_as_bucket_view=True, find_unused_parameters=True),
+        strategy=strategy,
         callbacks=[checkpointer, progress_bar],
         accumulate_grad_batches=acc_batches,
         logger=logger,
         max_epochs=args.max_epochs,
+        limit_train_batches=args.limit_train_batches,
+        limit_val_batches=args.limit_val_batches,
     )
     trainer.fit(model, datamodule, ckpt_path=ckpt_path)

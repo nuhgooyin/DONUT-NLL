@@ -11,6 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import os
+
+# must be set before torch is imported; lets ops without an MPS kernel run on CPU
+os.environ.setdefault('PYTORCH_ENABLE_MPS_FALLBACK', '1')
+
 import argparse
 import io
 import pickle
@@ -27,8 +32,12 @@ from tqdm import tqdm
 from datasets import ArgoverseV2Dataset, WaymoDataset
 from datamodules import DEFAULT_WAYMO_TRANSFORM
 from predictors import DonutNLL
+from utils.mps_compat import apply_mps_workarounds
 
 torch.set_grad_enabled(False)
+
+# Number of naive (model-mode) predictions per agent that Waymo scoring accepts.
+NAIVE_MODES = 6
 
 
 def pack_npy(a: np.ndarray, *, compress=True) -> bytes:
@@ -46,6 +55,14 @@ def seed_all(seed: int = 0):
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
+
+
+def get_device() -> torch.device:
+    if torch.cuda.is_available():
+        return torch.device('cuda')
+    if torch.backends.mps.is_available():
+        return torch.device('mps')
+    return torch.device('cpu')
 
 
 def _safe_str(x) -> str:
@@ -99,7 +116,7 @@ def load_model(root, model_name, epoch=None):
         ckpt_path = root / model_name
         ckpt_path = next(ckpt_path.glob(f'epoch={epoch}*'))
     print('Loading', ckpt_path)
-    model = DonutNLL.load_from_checkpoint(ckpt_path)
+    model = DonutNLL.load_from_checkpoint(ckpt_path, map_location='cpu')
     model = model.eval()
     return model
 
@@ -132,7 +149,9 @@ def build_sample_pickle(
     batch_size: int = 8,
 ) -> Path:
     seed_all()
-    model = load_model(ckpt_root, model_name, epoch=epoch).cuda()
+    device = get_device()
+    apply_mps_workarounds()
+    model = load_model(ckpt_root, model_name, epoch=epoch).to(device)
     dataset = model.map_encoder.dataset
 
     samples_steps = (29, 49, 79) if dataset == 'waymo' else (59,)
@@ -156,7 +175,7 @@ def build_sample_pickle(
             print(eval_mask)
             continue
 
-        pred = model(batch.cuda())[-1][0]
+        pred = model(batch.to(device))[-1][0]
         pred = pred[eval_mask]
 
         pi = pred.pi.detach().cpu()
@@ -198,11 +217,18 @@ def build_sample_pickle(
                         scene_pos_mean[agent_idx, :, step_idx, :].numpy()
                     )
 
+                naive_pos = np.stack(naive_pos_steps, axis=1)
+                naive_pi = scene_pi[agent_idx].numpy()
+                if naive_pi.shape[0] > NAIVE_MODES:
+                    # Waymo scoring allows NAIVE_MODES predictions: keep the most probable modes.
+                    keep = np.argsort(-naive_pi, kind='stable')[:NAIVE_MODES]
+                    naive_pos, naive_pi = naive_pos[keep], naive_pi[keep]
+
                 scene_samples[agent_id] = {
                     'samples_pos': pack_npy(np.stack(sample_pos_steps, axis=1)),
                     'samples_head': pack_npy(np.stack(sample_head_steps, axis=1)),
-                    'naive_pos': pack_npy(np.stack(naive_pos_steps, axis=1)),
-                    'naive_pi': pack_npy(scene_pi[agent_idx].numpy()),
+                    'naive_pos': pack_npy(naive_pos),
+                    'naive_pi': pack_npy(naive_pi),
                 }
 
             samples_db[scene_key] = scene_samples
@@ -227,6 +253,7 @@ def main() -> None:
     parser.add_argument('--epoch', type=int, default=None)
     parser.add_argument('--split', type=str, default='val')
     parser.add_argument('--batch_size', type=int, default=8)
+    parser.add_argument('--num_samples', type=int, default=3000)
     args = parser.parse_args()
 
     build_sample_pickle(
@@ -236,6 +263,7 @@ def main() -> None:
         save_dir=Path(args.save_dir),
         epoch=args.epoch,
         split=args.split,
+        num_samples=args.num_samples,
         batch_size=args.batch_size,
     )
 

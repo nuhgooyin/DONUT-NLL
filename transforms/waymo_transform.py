@@ -121,7 +121,7 @@ class WaymoTransform(BaseTransform):
         self.inpaint_partial = inpaint_partial
         self.remove_partial = remove_partial
 
-    def __call__(self, data: HeteroData) -> HeteroData:
+    def forward(self, data: HeteroData) -> HeteroData:
         if self.dataset != 'waymo':
             return data
 
