@@ -1,0 +1,116 @@
+diff -u a/apply_policies.py b/apply_policies.py
+--- a/apply_policies.py	2026-09-25 17:07:07
++++ b/apply_policies.py	2026-09-25 17:07:33
+@@ -31,6 +31,21 @@
+ WAYMO_RECT_LENGTHS = (2, 3.6, 6)
+ 
+ 
++# Tuning knobs (DONUT-NLL slurm/tradie_tune.patch). Unset = original behaviour.
++def _env_floats(name, default):
++    value = os.environ.get(name)
++    return default if not value else tuple(float(x) for x in value.split(','))
++
++
++TUNE_POLICIES = tuple(os.environ.get('TUNE_POLICIES', 'fde_adam,mAP_rectangles').split(','))
++TUNE_RECT_SCALE = _env_floats('TUNE_RECT_SCALE', (1.0,))  # one value, or one per horizon (3 s, 5 s, 8 s)
++TUNE_WIDTH_RATIO = float(os.environ.get('TUNE_WIDTH_RATIO', 0.5))  # half-width / half-length
++TUNE_PI = os.environ.get('TUNE_PI', 'last')  # window confidence: 'last' (8 s counts) or 'mean' over horizons
++TUNE_ADAM_STEPS = int(os.environ.get('TUNE_ADAM_STEPS', 300))
++TUNE_ADAM_LR = float(os.environ.get('TUNE_ADAM_LR', 0.2))
++TUNE_N_INIT = int(os.environ.get('TUNE_N_INIT', 10))
++
++
+ @dataclass(frozen=True)
+ class DatasetConfig:
+     steps_in_pkl: tuple[int, ...]
+@@ -203,11 +218,14 @@
+     print(f'steps_in_pkl={cfg.steps_in_pkl}')
+     print(f'total_length={cfg.total_length}')
+     print(f'subsample={cfg.subsample}')
++    print(f'tune: policies={TUNE_POLICIES} rect_scale={TUNE_RECT_SCALE} width_ratio={TUNE_WIDTH_RATIO} '
++          f'pi={TUNE_PI} adam_steps={TUNE_ADAM_STEPS} adam_lr={TUNE_ADAM_LR} n_init={TUNE_N_INIT}')
++    policies = [p for p in cfg.policies if p in TUNE_POLICIES]
+ 
+     torch.set_grad_enabled(False)
+ 
+     predictions_naive = {}
+-    predictions_by_opt = {opt: {} for opt in cfg.policies}
++    predictions_by_opt = {opt: {} for opt in policies}
+ 
+     scene_keys = list(gt_db.keys())
+ 
+@@ -243,7 +261,7 @@
+ 
+         N, S, _, _ = pos_all.shape
+ 
+-        for policy in cfg.policies:
++        for policy in policies:
+             if policy == 'fde_adam':
+                 endpoints = []
+ 
+@@ -253,6 +271,9 @@
+                     res = optimize_fde_adam(
+                         pos_step,
+                         K=K,
++                        adam_steps=TUNE_ADAM_STEPS,
++                        adam_lr=TUNE_ADAM_LR,
++                        N_init=TUNE_N_INIT,
+                     )
+ 
+                     endpoints_step = res['endpoints'].detach().cpu()  # (N, K, 2)
+@@ -271,11 +292,13 @@
+                     raise ValueError(f'mAP_rectangles requires heads')
+ 
+                 endpoints = []
++                count_sum = 0.0
+ 
+                 for col in range(len(cfg.steps_in_pkl)):
+                     pos_step = pos_all[:, :, col, :].to(device)  # (N, S, 2)
+                     head_step = head_all[:, :, col].to(device)
+-                    rect_len = cfg.rect_lengths[col]
++                    scale = TUNE_RECT_SCALE[col] if len(TUNE_RECT_SCALE) > 1 else TUNE_RECT_SCALE[0]
++                    rect_len = cfg.rect_lengths[col] * scale
+ 
+                     res = optimize_map_rectangles(
+                         pos_step,
+@@ -283,14 +306,19 @@
+                         velocities=velocities,
+                         K=K,
+                         thresh_long=rect_len,
++                        width_ratio=TUNE_WIDTH_RATIO,
+                     )
+ 
+                     endpoints_step = res['endpoints'].detach().cpu()  # (N, K, 2)
+                     endpoints.append(endpoints_step)
++                    count_sum = count_sum + res['counts'].detach().cpu()
+ 
+                 endpoints = torch.stack(endpoints, dim=2)  # (N, K, M, 2)
+ 
+-                pi = res['counts'].detach().cpu() / float(S)
++                if TUNE_PI == 'mean':
++                    pi = count_sum / float(S * len(cfg.steps_in_pkl))
++                else:
++                    pi = res['counts'].detach().cpu() / float(S)
+ 
+             else:
+                 raise RuntimeError(f'Unknown policies: {policy}')
+diff -u a/optimizers.py b/optimizers.py
+--- a/optimizers.py	2026-09-25 17:07:08
++++ b/optimizers.py	2026-09-25 17:07:33
+@@ -100,6 +100,7 @@
+     velocities: torch.Tensor,
+     K: int,
+     thresh_long: float,
++    width_ratio: float = 0.5,
+ ) -> dict[str, Any]:
+     """Greedily place oriented rectangles to cover sampled endpoints for mAP.
+ 
+@@ -152,7 +153,7 @@
+         min=thresh_long / 2,
+         max=thresh_long,
+     ).to(positions.dtype)
+-    half_W = half_L / 2.0
++    half_W = half_L * width_ratio
+ 
+     lengths[:] = half_L
+     widths[:] = half_W
