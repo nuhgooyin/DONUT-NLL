@@ -1,0 +1,262 @@
+diff --git a/datasets/waymo_dataset.py b/datasets/waymo_dataset.py
+index 0060552..9ed2501 100644
+--- a/datasets/waymo_dataset.py
++++ b/datasets/waymo_dataset.py
+@@ -15,6 +15,7 @@ import os
+ import pickle
+ from typing import Callable, List, Optional, Tuple, Union
+ 
++import torch
+ from torch_geometric.data import Dataset
+ from torch_geometric.data import HeteroData
+ 
+@@ -73,4 +74,44 @@ class WaymoDataset(Dataset):
+ 
+     def get(self, idx: int) -> HeteroData:
+         with open(self.processed_paths[idx], 'rb') as handle:
+-            return HeteroData(pickle.load(handle))
++            data = HeteroData(pickle.load(handle))
++        speed_dir = os.environ.get('SPEED_LIMIT_DIR')
++        if speed_dir:
++            attach_speed_limits(data, _speed_limit_table(os.path.join(speed_dir, f'{self.split}.pkl')))
++        return data
++
++
++_SPEED_LIMIT_TABLES = {}
++
++
++def _speed_limit_table(path):
++    # {scenario_id: (speed_limit_mph per lane, lane type per lane)}, from slurm/speed_limits.py.
++    # Loaded once per process (each DataLoader worker keeps its own copy).
++    if path not in _SPEED_LIMIT_TABLES:
++        with open(path, 'rb') as handle:
++            _SPEED_LIMIT_TABLES[path] = pickle.load(handle)
++    return _SPEED_LIMIT_TABLES[path]
++
++
++MPH_TO_M_PER_STEP = 0.44704 * 0.1  # mph -> m/s -> metres per 0.1 s step
++
++
++def attach_speed_limits(data, table):
++    # Lanes are the first polygons, in the raw scenario's map-feature order
++    # (preprocess_waymo.get_map_features); check that by their lane types.
++    scenario_id = data['scenario_id']
++    if scenario_id not in table:
++        raise KeyError(f'no speed limits for scenario {scenario_id}')
++    mph, lane_types = table[scenario_id]
++    num_lanes = len(mph)
++    pl_type = data['map_polygon']['type']
++    if num_lanes > len(pl_type) or not torch.equal(
++            pl_type[:num_lanes].long(), torch.as_tensor(lane_types).long()):
++        raise ValueError(f'speed limits do not line up with the lane polygons of {scenario_id}')
++    speed = torch.zeros(len(pl_type))
++    known = torch.zeros(len(pl_type), dtype=torch.bool)
++    mph = torch.as_tensor(mph, dtype=torch.float32)
++    speed[:num_lanes] = mph * MPH_TO_M_PER_STEP
++    known[:num_lanes] = mph > 0
++    data['map_polygon']['speed_limit'] = speed
++    data['map_polygon']['speed_limit_known'] = known
+diff --git a/modules/qcnet_map_encoder.py b/modules/qcnet_map_encoder.py
+index 319de65..fa5dfa6 100644
+--- a/modules/qcnet_map_encoder.py
++++ b/modules/qcnet_map_encoder.py
+@@ -37,7 +37,8 @@ class QCNetMapEncoder(nn.Module):
+                  hidden_dim: int,
+                  num_historical_steps: int,
+                  pl2pl_radius: float,
+-                 num_layers: int) -> None:
++                 num_layers: int,
++                 speed_limit_input: bool = False) -> None:
+         super().__init__()
+         self.dataset = dataset
+         self.hidden_dim = hidden_dim
+@@ -82,6 +83,15 @@ class QCNetMapEncoder(nn.Module):
+         )
+         self.apply(weight_init)
+ 
++        self.speed_limit_input = speed_limit_input
++        if speed_limit_input:
++            # Lane speed limit (metres per 0.1 s, the unit of the motion vectors), added to each
++            # polygon's features where known. The output layer starts at zero, so a model
++            # warm-started from a checkpoint without this branch is unchanged until trained.
++            self.speed_pl_emb = FourierEmbedding(input_dim=1, hidden_dim=hidden_dim)
++            nn.init.zeros_(self.speed_pl_emb.to_out[-1].weight)
++            nn.init.zeros_(self.speed_pl_emb.to_out[-1].bias)
++
+     def forward(self, data: HeteroData) -> Dict[str, torch.Tensor]:
+         pos_pt = data['map_point']['position'][:, :2].contiguous()
+         orient_pt = data['map_point']['orientation'].contiguous()
+@@ -104,6 +114,13 @@ class QCNetMapEncoder(nn.Module):
+                              categorical_embs=x_pt_categorical_embs)
+         x_pl = self.x_pl_emb(continuous_inputs=x_pl,
+                              categorical_embs=x_pl_categorical_embs)
++        if self.speed_limit_input:
++            if 'speed_limit' not in data['map_polygon']:
++                raise KeyError('--speed_limit_input needs lane speed limits: set SPEED_LIMIT_DIR '
++                               '(see slurm/speed_limits.py)')
++            speed = self.speed_pl_emb(
++                continuous_inputs=data['map_polygon']['speed_limit'].unsqueeze(-1))
++            x_pl = x_pl + speed * data['map_polygon']['speed_limit_known'].unsqueeze(-1).to(speed.dtype)
+ 
+         edge_index_pt2pl = data['map_point', 'to', 'map_polygon']['edge_index']
+         rel_pos_pt2pl = pos_pt[edge_index_pt2pl[0]] - \
+diff --git a/predictors/donut_nll.py b/predictors/donut_nll.py
+index 4bb6a52..df69b8a 100644
+--- a/predictors/donut_nll.py
++++ b/predictors/donut_nll.py
+@@ -79,6 +79,9 @@ class DonutNLL(pl.LightningModule):
+         velocity_input:
+             If ``True``, the proposer also embeds each history token's measured
+             velocity at its last step (masked where that state was not observed).
++        speed_limit_input:
++            If ``True``, the map encoder also embeds each lane's speed limit (masked where
++            unknown). Needs per-lane speed limits from ``SPEED_LIMIT_DIR``.
+     """
+ 
+     def __init__(
+@@ -106,6 +109,7 @@ class DonutNLL(pl.LightningModule):
+         decay_epochs,
+         checkpoint_social=False,
+         velocity_input=0,
++        speed_limit_input=0,
+         **_,
+     ):
+         super().__init__()
+@@ -143,6 +147,7 @@ class DonutNLL(pl.LightningModule):
+             num_historical_steps=t_hist,
+             pl2pl_radius=map_enc_radius,
+             num_layers=map_enc_layers,
++            speed_limit_input=bool(speed_limit_input),
+         )
+ 
+         if position_distribution in {'gaussian', 'laplace'}:
+@@ -624,4 +629,5 @@ class DonutNLL(pl.LightningModule):
+                  '(activation checkpointing). Saves GPU memory on crowded scenes; same results.',
+         )
+         parser.add_argument('--velocity_input', type=int, default=0)
++        parser.add_argument('--speed_limit_input', type=int, default=0)
+         return parent_parser
+diff --git a/slurm/speed_limits.py b/slurm/speed_limits.py
+new file mode 100644
+index 0000000..2043671
+--- /dev/null
++++ b/slurm/speed_limits.py
+@@ -0,0 +1,104 @@
++"""Per-lane speed limits for Waymo scenes. The processed scenes don't include them, so they are kept in
++a separate file per split and attached at load time.
++
++  python slurm/speed_limits.py --raw_dir data/waymo/raw/training --first 0 --last 399 \
++      --out <dir>/train.pkl --workers 24
++  python slurm/speed_limits.py --raw_dir data/waymo/raw/validation --out <dir>/val.pkl --workers 24
++
++Writes {scenario_id: (speed_limit_mph float16[num_lanes], lane_type uint8[num_lanes])}, with lanes in
++the scenario's map-feature order: the order preprocess_waymo.py gives the lane polygons, which come
++first. With SPEED_LIMIT_DIR=<dir>, WaymoDataset attaches them as map_polygon `speed_limit` and
++`speed_limit_known`, after checking the lane types line up.
++"""
++import argparse
++import os
++import pickle
++import re
++import struct
++import sys
++from concurrent.futures import ProcessPoolExecutor
++
++import numpy as np
++
++REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++sys.path.append(os.path.join(REPO, 'preprocess', 'waymo_protos'))
++
++SHARD_RE = re.compile(r'tfrecord-(\d+)-of-\d+$')
++
++
++def _read_tfrecord(path):
++    # TFRecord layout: uint64 length, uint32 crc, data, uint32 crc
++    with open(path, 'rb') as handle:
++        while True:
++            header = handle.read(12)
++            if not header:
++                return
++            if len(header) < 12:
++                raise ValueError(f'{path}: truncated record header')
++            (length,) = struct.unpack('<Q', header[:8])
++            data = handle.read(length)
++            if len(data) < length:
++                raise ValueError(f'{path}: truncated record')
++            handle.read(4)
++            yield data
++
++
++def speed_limits(path):
++    from waymo_open_dataset.protos import scenario_pb2
++
++    out = {}
++    lanes = unknown = 0
++    for record in _read_tfrecord(path):
++        scenario = scenario_pb2.Scenario.FromString(record)
++        lane = [f.lane for f in scenario.map_features if f.HasField('lane')]
++        mph = np.array([l.speed_limit_mph for l in lane], dtype=np.float16)
++        out[scenario.scenario_id] = (mph, np.array([l.type for l in lane], dtype=np.uint8))
++        lanes += len(lane)
++        unknown += int((mph <= 0).sum())
++    return path, out, lanes, unknown
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument('--raw_dir', required=True)
++    parser.add_argument('--first', type=int, default=None, help='first shard index (default: all files)')
++    parser.add_argument('--last', type=int, default=None)
++    parser.add_argument('--out', required=True)
++    parser.add_argument('--workers', type=int, default=int(os.environ.get('SLURM_CPUS_PER_TASK', 4)))
++    args = parser.parse_args()
++
++    files = []
++    for name in sorted(os.listdir(args.raw_dir)):
++        m = SHARD_RE.search(name)
++        if not m:
++            continue
++        idx = int(m.group(1))
++        if (args.first is None or idx >= args.first) and (args.last is None or idx <= args.last):
++            files.append(os.path.join(args.raw_dir, name))
++    if args.first is not None and args.last is not None and len(files) != args.last - args.first + 1:
++        sys.exit(f'expected {args.last - args.first + 1} files, found {len(files)}')
++    print(f'{len(files)} raw files', flush=True)
++
++    table = {}
++    lanes = unknown = 0
++    with ProcessPoolExecutor(args.workers) as pool:
++        for path, out, n, u in pool.map(speed_limits, files):
++            dup = table.keys() & out.keys()
++            if dup:
++                sys.exit(f'{path}: duplicate scenario IDs, e.g. {next(iter(dup))}')
++            table.update(out)
++            lanes += n
++            unknown += u
++            print(f'{os.path.basename(path)} {len(out)} scenes', flush=True)
++
++    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
++    tmp = args.out + '.tmp'
++    with open(tmp, 'wb') as handle:
++        pickle.dump(table, handle, protocol=pickle.HIGHEST_PROTOCOL)
++    os.replace(tmp, args.out)
++    print(f'TOTAL {len(table)} scenes, {lanes} lanes, {unknown} without a speed limit '
++          f'({unknown / max(lanes, 1):.1%}) -> {args.out}')
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/transforms/scene_adaptions.py b/transforms/scene_adaptions.py
+index 37d75e4..93d34c8 100644
+--- a/transforms/scene_adaptions.py
++++ b/transforms/scene_adaptions.py
+@@ -66,6 +66,9 @@ def remove_polygons(data, drop_pls):
+     data['map_point']['num_nodes'] = len(data['map_point']['position'])
+     for key in ['position', 'orientation', 'height', 'type', 'is_interpolating']:
+         data['map_polygon'][key] = data['map_polygon'][key][~drop_pls]
++    for key in ['speed_limit', 'speed_limit_known']:  # present only with SPEED_LIMIT_DIR
++        if key in data['map_polygon']:
++            data['map_polygon'][key] = data['map_polygon'][key][~drop_pls]
+     data['map_polygon']['num_nodes'] = len(data['map_polygon']['position'])
+ 
+     data['map_point', 'to', 'map_polygon'].edge_index = data[

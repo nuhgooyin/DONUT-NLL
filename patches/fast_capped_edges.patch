@@ -1,0 +1,33 @@
+diff --git a/layers/donut_attentions.py b/layers/donut_attentions.py
+index 7bafa28..7049891 100644
+--- a/layers/donut_attentions.py
++++ b/layers/donut_attentions.py
+@@ -195,6 +195,28 @@ class RoadAttention(nn.Module):
+                 pl_edges = torch.empty(2, 0, dtype=torch.long, device=dst_pos.device)
+                 src_pos = pl_pos[:0]
+                 src_head = pl_head[:0]
++            elif mode == 'anchor' and max_degree:
++                # Same edges as the general path below, found more cheaply: search with the cap first.
++                # A polygon that comes back with fewer than max_degree tokens already has all of them;
++                # only polygons that filled up are searched again without a cap and ranked by distance.
++                x_keep, b_keep = dst_pos[keep], dst_batch[keep]
++                e = radius(x=x_keep, y=pl_pos, r=radius_r2a, batch_x=b_keep,
++                           batch_y=pl_batch, max_num_neighbors=max_degree)
++                full = torch.bincount(e[0], minlength=pl_pos.shape[0]) >= max_degree
++                if bool(full.any()):
++                    full_pl = full.nonzero().squeeze(-1)
++                    cap = int(torch.bincount(b_keep).max())
++                    e_full = radius(x=x_keep, y=pl_pos[full_pl], r=radius_r2a, batch_x=b_keep,
++                                    batch_y=pl_batch[full_pl], max_num_neighbors=cap)
++                    pl_f, tok_f = full_pl[e_full[0]], e_full[1]
++                    dist_f = torch.linalg.norm(pl_pos[pl_f] - x_keep[tok_f], dim=-1)
++                    near = _rank_in_group(pl_f, dist_f) < max_degree
++                    e = torch.cat([e[:, ~full[e[0]]], torch.stack([pl_f[near], tok_f[near]])], dim=1)
++                    # order by polygon, then token, like the radius search
++                    e = e[:, torch.argsort(e[0] * x_keep.shape[0] + e[1])]
++                pl_edges = torch.stack([e[0], keep[e[1]]])
++                src_pos = pl_pos[pl_edges[0]]
++                src_head = pl_head[pl_edges[0]]
+             else:
+                 # no cap in the search: a source can't have more neighbours than its scene has tokens
+                 cap = int(torch.bincount(dst_batch[keep]).max())

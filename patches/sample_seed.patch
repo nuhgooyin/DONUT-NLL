@@ -1,0 +1,32 @@
+diff --git a/sample_donut_nll.py b/sample_donut_nll.py
+index b5cfc06..4682033 100644
+--- a/sample_donut_nll.py
++++ b/sample_donut_nll.py
+@@ -151,8 +151,9 @@ def build_sample_pickle(
+     num_samples: int = 3000,
+     batch_size: int = 8,
+     overrides: Optional[dict] = None,
++    seed: int = 0,
+ ) -> Path:
+-    seed_all()
++    seed_all(seed)
+     device = get_device()
+     apply_mps_workarounds()
+     model = load_model(ckpt_root, model_name, epoch=epoch, overrides=overrides).to(device)
+@@ -258,6 +259,8 @@ def main() -> None:
+     parser.add_argument('--split', type=str, default='val')
+     parser.add_argument('--batch_size', type=int, default=8)
+     parser.add_argument('--num_samples', type=int, default=3000)
++    parser.add_argument('--seed', type=int, default=0,
++                        help='Random seed for the sample draw (default 0, as before).')
+     parser.add_argument('--road_edges', type=str, default=None, choices=['anchor', 'nearest_point'],
+                         help="Override the checkpoint's road edges (default: keep).")
+     parser.add_argument('--road_max_degree', type=int, default=None,
+@@ -274,6 +277,7 @@ def main() -> None:
+         num_samples=args.num_samples,
+         batch_size=args.batch_size,
+         overrides={'road_edges': args.road_edges, 'road_max_degree': args.road_max_degree},
++        seed=args.seed,
+     )
+ 
+ 

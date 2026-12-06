@@ -1,0 +1,242 @@
+diff --git a/layers/tokenizers.py b/layers/tokenizers.py
+index c59a13a..8654381 100644
+--- a/layers/tokenizers.py
++++ b/layers/tokenizers.py
+@@ -20,7 +20,8 @@ from utils import angle_between_2d_vectors
+ 
+ 
+ class Tokenizer(nn.Module):
+-    def __init__(self, hidden_dim, t_per_tok, type_count, has_feature_input):
++    def __init__(self, hidden_dim, t_per_tok, type_count, has_feature_input,
++                 has_state_input=False):
+         super().__init__()
+         inp_dim = 8
+         self.hidden_dim = hidden_dim
+@@ -42,8 +43,19 @@ class Tokenizer(nn.Module):
+         self.type_emb = nn.Embedding(type_count, hidden_dim)
+         self.joint_mlp = MLPLayer(hidden_dim, hidden_dim, hidden_dim)
+ 
++        if has_state_input:
++            # Measured state at the token's last step: longitudinal and lateral
++            # velocity and speed in the token frame, in metres per 0.1 s (the same
++            # units as the motion vectors below). The output layer starts at zero,
++            # so a model warm-started from a checkpoint without this branch
++            # produces exactly the same outputs until it is trained.
++            self.state_emb = FourierEmbedding(3, hidden_dim)
++            nn.init.zeros_(self.state_emb.to_out[-1].weight)
++            nn.init.zeros_(self.state_emb.to_out[-1].bias)
++
+     def forward(
+-        self, x_pos, x_head, x_type, feature_input=None
++        self, x_pos, x_head, x_type, feature_input=None,
++        state_input=None, state_mask=None,
+     ):
+         x_mot_vec = x_pos[..., 1:, :] - x_pos[..., :-1, :]
+         x_vel = torch.linalg.norm(x_mot_vec, dim=-1)
+@@ -67,6 +79,12 @@ class Tokenizer(nn.Module):
+         x = self.x_mlp(x)
+         if feature_input is not None:
+             x += self.feature_mlp(feature_input)
++        if state_input is not None:
++            s = self.state_emb(state_input.reshape(-1, state_input.shape[-1]))
++            s = s.reshape(*state_input.shape[:-1], self.hidden_dim)
++            if state_mask is not None:
++                s = s * state_mask.unsqueeze(-1).to(s.dtype)
++            x = x + s
+         x += self.type_emb(x_type)
+         x = self.joint_mlp(x)
+ 
+diff --git a/modules/donut_net.py b/modules/donut_net.py
+index 69a7c61..29a554d 100644
+--- a/modules/donut_net.py
++++ b/modules/donut_net.py
+@@ -26,7 +26,7 @@ class DonutNet(nn.Module):
+             self, hidden_dim, t_per_tok, type_count, pos_params_per_dim,
+             over_predict, has_feature_input, has_feature_output,
+             order, repetitions, radius_r, radius_s, edge_limit, mode_config,
+-            checkpoint_social=False):
++            checkpoint_social=False, state_input=False):
+         super().__init__()
+         self.edge_limit = edge_limit
+         if any([c not in 'trsm' for c in order]):
+@@ -37,7 +37,8 @@ class DonutNet(nn.Module):
+         self.radius_s = radius_s
+ 
+         self.tokenizer = Tokenizer(
+-            hidden_dim, t_per_tok, type_count, has_feature_input)
++            hidden_dim, t_per_tok, type_count, has_feature_input,
++            has_state_input=state_input)
+ 
+         attentions = []
+         for _ in range(self.repetitions):
+@@ -64,7 +65,8 @@ class DonutNet(nn.Module):
+     def forward(
+         self, x_pos, x_head, x_type, x_mask, x_batch, pred_step,
+         pl_x, pl_pos, pl_head, pl_batch,
+-        proposed=None, past=None, feature_input=None
++        proposed=None, past=None, feature_input=None,
++        state_vel=None, state_mask=None,
+     ):
+         if past is not None:
+             past_temps, past_pos, past_head, past_mask = past
+@@ -81,7 +83,16 @@ class DonutNet(nn.Module):
+         tok_pos_m = x_pos[:, :, :, -1:]
+         tok_head_m = x_head[:, :, :, -1:]
+         x_pos, x_head = global_to_local(x_pos, x_head, tok_pos_m, tok_head_m)
+-        x = self.tokenizer(x_pos, x_head, x_type, feature_input)
++        state_input = None
++        if state_vel is not None:
++            # measured velocity (global frame, m/s) -> token frame, like global_to_local
++            c, s = tok_head_m[..., 0].cos(), tok_head_m[..., 0].sin()
++            v_lon = state_vel[..., 0] * c + state_vel[..., 1] * s
++            v_lat = -state_vel[..., 0] * s + state_vel[..., 1] * c
++            state_input = 0.1 * torch.stack(
++                [v_lon, v_lat, torch.hypot(v_lon, v_lat)], dim=-1)
++        x = self.tokenizer(x_pos, x_head, x_type, feature_input,
++                           state_input, state_mask)
+         tok_pos = tok_pos_m[:, :, :, 0]
+         tok_head = tok_head_m[:, :, :, 0]
+         tok_mask = x_mask.all(3)
+diff --git a/predictors/donut_nll.py b/predictors/donut_nll.py
+index 2f37bc7..4bb6a52 100644
+--- a/predictors/donut_nll.py
++++ b/predictors/donut_nll.py
+@@ -76,6 +76,9 @@ class DonutNLL(pl.LightningModule):
+         checkpoint_social:
+             If ``True``, use activation checkpointing in every ``SocialAttention`` layer:
+             per-edge activations are recomputed during backward instead of stored.
++        velocity_input:
++            If ``True``, the proposer also embeds each history token's measured
++            velocity at its last step (masked where that state was not observed).
+     """
+ 
+     def __init__(
+@@ -102,6 +105,7 @@ class DonutNLL(pl.LightningModule):
+         weight_decay,
+         decay_epochs,
+         checkpoint_social=False,
++        velocity_input=0,
+         **_,
+     ):
+         super().__init__()
+@@ -131,6 +135,7 @@ class DonutNLL(pl.LightningModule):
+ 
+         self.refine = refine
+         self.overpredict = overpredict
++        self.velocity_input = bool(velocity_input)
+ 
+         self.map_encoder = QCNetMapEncoder(
+             dataset=dataset,
+@@ -160,6 +165,7 @@ class DonutNLL(pl.LightningModule):
+             has_feature_output=self.refine,
+             **level_config,
+             mode_config=mode_config,
++            state_input=self.velocity_input,
+         )
+         logits_per_ts = t_per_tok if loss_type == 'step_nll' else 1
+         self.to_logits_proposer = MLPLayer(
+@@ -246,6 +252,17 @@ class DonutNLL(pl.LightningModule):
+         x_mask = x_mask.reshape(num_agents, 1, num_hist, self.t_per_tok)
+         x_type = x_type.reshape(num_agents, 1, 1)
+ 
++        hist_vel = hist_obs = None
++        if self.velocity_input:
++            # measured velocity at the last step of each history token, and whether
++            # that state was observed (inpainting marks every history step valid,
++            # but leaves the velocity of filled-in steps at zero)
++            last = torch.arange(start, self.t_hist)[self.t_per_tok - 1 :: self.t_per_tok]
++            hist_vel = inp['agent']['velocity'][:, last, :2].reshape(num_agents, 1, num_hist, 2)
++            obs = inp['agent']['observed_mask'] if 'observed_mask' in inp['agent'] \
++                else inp['agent']['valid_mask']
++            hist_obs = obs[:, last].reshape(num_agents, 1, num_hist).float()
++
+         # encode history
+         xs, proposer_past = self.proposer(
+             x_pos[:, :, :-1],
+@@ -258,6 +275,8 @@ class DonutNLL(pl.LightningModule):
+             pl_pos,
+             pl_head,
+             pl_batch,
++            state_vel=None if hist_vel is None else hist_vel[:, :, :-1],
++            state_mask=None if hist_obs is None else hist_obs[:, :, :-1],
+         )
+ 
+         if self.refine:
+@@ -288,6 +307,14 @@ class DonutNLL(pl.LightningModule):
+             logits_refiner = []
+ 
+         for pred_step in range(1, num_pred + 1):
++            state_kw = {}
++            if self.velocity_input and pred_step == 1:
++                # only the last history token has a measured state; predicted
++                # tokens see it through temporal attention
++                state_kw = dict(
++                    state_vel=hist_vel[:, :, -1:].repeat_interleave(self.num_modes, 1),
++                    state_mask=hist_obs[:, :, -1:].repeat_interleave(self.num_modes, 1),
++                )
+             xs, proposer_past = self.proposer(
+                 x_pos,
+                 x_head,
+@@ -300,6 +327,7 @@ class DonutNLL(pl.LightningModule):
+                 pl_head,
+                 pl_batch,
+                 past=proposer_past,
++                **state_kw,
+             )
+             pred_proposer['pos'].append(xs['pos'])
+             pred_proposer['pos_params'].append(xs['pos_params'])
+@@ -595,4 +623,5 @@ class DonutNLL(pl.LightningModule):
+             help='Recompute SocialAttention activations in backward instead of storing them '
+                  '(activation checkpointing). Saves GPU memory on crowded scenes; same results.',
+         )
++        parser.add_argument('--velocity_input', type=int, default=0)
+         return parent_parser
+diff --git a/train_donut_nll.py b/train_donut_nll.py
+index 5cdb78a..3bbb110 100644
+--- a/train_donut_nll.py
++++ b/train_donut_nll.py
+@@ -48,6 +48,10 @@ def load_args():
+     parser.add_argument('--limit_val_batches', type=float, default=None)
+     parser.add_argument('--tqdm_update', type=int, default=1)
+     parser.add_argument('--job_id', type=int, default=-1)
++    parser.add_argument('--init_ckpt', type=str, default=None,
++                        help='Start from these weights, e.g. the released checkpoint. Parameters '
++                             'it lacks (such as the --velocity_input branch) keep their init. '
++                             'Ignored when resuming from ckpts/<name>/.')
+ 
+     DonutNLL.add_model_specific_args(parser)
+ 
+@@ -73,6 +77,10 @@ if __name__ == '__main__':
+     print(args.name)
+ 
+     model = DonutNLL(**vars(args))
++    if args.init_ckpt:
++        state = torch.load(args.init_ckpt, map_location='cpu', weights_only=False)['state_dict']
++        missing, unexpected = model.load_state_dict(state, strict=False)
++        print(f'Initialized from {args.init_ckpt}; new parameters: {missing}; unused: {unexpected}')
+ 
+     if args.dataset == 'av2':
+         datamodule = ArgoverseV2DataModule(**vars(args))
+diff --git a/transforms/waymo_transform.py b/transforms/waymo_transform.py
+index 1dd8b09..befb501 100644
+--- a/transforms/waymo_transform.py
++++ b/transforms/waymo_transform.py
+@@ -89,6 +89,7 @@ def remove_partial(data):
+         'velocity',
+         'dimensions',
+         'valid_mask',
++        'observed_mask',
+         'predict_mask',
+         'interesting_mask',
+         'type',
+@@ -130,6 +131,10 @@ class WaymoTransform(BaseTransform):
+         data['agent']['category'][to_pred & full_valid] = 3
+         data['agent']['category'][to_pred & ~full_valid] = 3  # 1
+ 
++        # which history states were actually observed: inpainting below marks
++        # every history step valid but leaves velocity at zero where it fills in
++        data['agent']['observed_mask'] = data['agent']['valid_mask'][:, :11].clone()
++
+         if self.inpaint_partial:
+             data = inpaint_waymo(data)
+ 

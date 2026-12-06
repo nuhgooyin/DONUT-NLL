@@ -1,0 +1,46 @@
+diff --git a/sample_donut_nll.py b/sample_donut_nll.py
+index ce71953..ef4c650 100644
+--- a/sample_donut_nll.py
++++ b/sample_donut_nll.py
+@@ -345,6 +345,8 @@ def main() -> None:
+     parser.add_argument('--calib', type=str, default=None,
+                         help='JSON calibration (mode-weight temperature, spread multipliers per step).')
+     parser.add_argument('--sample_heading', type=str, default='mean', choices=['mean', 'vonmises'])
++    parser.add_argument('--deterministic', action='store_true',
++                        help='Deterministic GPU kernels: identical outputs run to run (about +20%% time).')
+     parser.add_argument('--variants', type=str, default=None,
+                         help='JSON {name: {"calib": path or null, "heading": mean|vonmises}}: paired sampling, '
+                              'one forward pass and one set of random numbers for all variants.')
+@@ -353,6 +355,12 @@ def main() -> None:
+     parser.add_argument('--road_max_degree', type=int, default=None,
+                         help="Override the checkpoint's road-attention cap; 0 = no cap (default: keep).")
+     args = parser.parse_args()
++    if args.deterministic:
++        # deterministic GPU kernels (PyG's scatter-adds otherwise use atomics, so forward passes differ
++        # run to run); about +20% sampling time on an L40S
++        os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
++        torch.use_deterministic_algorithms(True, warn_only=True)
++        torch.backends.cudnn.benchmark = False
+ 
+     build_sample_pickle(
+         args.model_name,
+diff --git a/slurm/sample.sh b/slurm/sample.sh
+index a08c237..0ff07b5 100755
+--- a/slurm/sample.sh
++++ b/slurm/sample.sh
+@@ -11,7 +11,8 @@
+ # Writes $SAVE_DIR/<model_name>-val.pkl.
+ # Overrides (env): DATA_ROOT (reads $DATA_ROOT/waymo/processed/val; default data),
+ #                  SAVE_DIR (default samples), BATCH_SIZE (default 4),
+-#                  SAMPLE_ARGS (extra sample_donut_nll.py arguments, e.g. --road_max_degree 0).
++#                  SAMPLE_ARGS (extra sample_donut_nll.py arguments, e.g. --road_max_degree 0),
++#                  DETERMINISTIC=1 (deterministic GPU kernels: reproducible forward passes, ~+20% time).
+ set -euo pipefail
+ 
+ ENV_DIR=${ENV_DIR:-$HOME/envs/donut}
+@@ -27,4 +28,4 @@ cd "$REPO_DIR"
+ export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
+ 
+ python sample_donut_nll.py "$MODEL" --data_root "${DATA_ROOT:-data}" --save_dir "${SAVE_DIR:-samples}" \
+-    --batch_size "${BATCH_SIZE:-4}" ${SAMPLE_ARGS:-}
++    --batch_size "${BATCH_SIZE:-4}" ${SAMPLE_ARGS:-} $([ "${DETERMINISTIC:-0}" = 1 ] && echo --deterministic)

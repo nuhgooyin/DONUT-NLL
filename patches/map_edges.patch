@@ -1,0 +1,342 @@
+diff --git a/layers/donut_attentions.py b/layers/donut_attentions.py
+index 2b5733d..7bafa28 100644
+--- a/layers/donut_attentions.py
++++ b/layers/donut_attentions.py
+@@ -151,8 +151,17 @@ class RoadAttention(nn.Module):
+         return x
+ 
+     @staticmethod
+-    def create_edges(pl_pos, pl_head, pl_batch, dst_pos, dst_head, dst_mask, dst_batch, radius_r2a, max_degree=100):
+-
++    def create_edges(pl_pos, pl_head, pl_batch, dst_pos, dst_head, dst_mask, dst_batch, radius_r2a,
++                     max_degree=None, mode='anchor', map_pts=None):
++        """Edges from map polygons (row 0) to agent tokens (row 1), and their relative poses.
++
++        mode='anchor' measures from each polygon's anchor (its first point); mode='nearest_point'
++        connects a token to a polygon when any of the polygon's map points is within radius_r2a,
++        and measures from the nearest such point (map_pts = (pt_pos, pt_head, pt_pl)).
++        max_degree=None is the released behaviour: at most 100 tokens per polygon, the first ones
++        in index order, and masked tokens are dropped after the cap. An integer N drops masked
++        tokens first and keeps the N nearest tokens per polygon (0: no cap).
++        """
+         num_modes = dst_pos.shape[1]
+         num_steps = dst_pos.shape[2]
+ 
+@@ -164,18 +173,59 @@ class RoadAttention(nn.Module):
+ 
+         dst_head_vec = torch.stack([dst_head.cos(), dst_head.sin()], dim=-1)
+ 
+-        # pl edges
+-        pl_edges = radius(x=dst_pos, y=pl_pos, r=radius_r2a,
+-                          batch_x=dst_batch, batch_y=pl_batch, max_num_neighbors=max_degree)
++        if mode == 'anchor' and max_degree is None:
++            # pl edges
++            pl_edges = radius(x=dst_pos, y=pl_pos, r=radius_r2a,
++                              batch_x=dst_batch, batch_y=pl_batch, max_num_neighbors=100)
+ 
+-        pl_edges = pl_edges[:, dst_mask[pl_edges[1]]]
++            pl_edges = pl_edges[:, dst_mask[pl_edges[1]]]
++            src_pos = pl_pos[pl_edges[0]]
++            src_head = pl_head[pl_edges[0]]
++        else:
++            if mode not in ('anchor', 'nearest_point'):
++                raise ValueError(f'road edge mode {mode} not known')
++            # masked tokens never take a slot
++            keep = dst_mask.nonzero().squeeze(-1)
++            if mode == 'anchor':
++                src_pos_all, src_head_all, src_pl, src_batch = pl_pos, pl_head, None, pl_batch
++            else:
++                pt_pos, pt_head, pt_pl = map_pts
++                src_pos_all, src_head_all, src_pl, src_batch = pt_pos, pt_head, pt_pl, pl_batch[pt_pl]
++            if keep.numel() == 0 or src_pos_all.shape[0] == 0:
++                pl_edges = torch.empty(2, 0, dtype=torch.long, device=dst_pos.device)
++                src_pos = pl_pos[:0]
++                src_head = pl_head[:0]
++            else:
++                # no cap in the search: a source can't have more neighbours than its scene has tokens
++                cap = int(torch.bincount(dst_batch[keep]).max())
++                e = radius(x=dst_pos[keep], y=src_pos_all, r=radius_r2a,
++                           batch_x=dst_batch[keep], batch_y=src_batch, max_num_neighbors=cap)
++                src, tok = e[0], keep[e[1]]
++                dist = torch.linalg.norm(src_pos_all[src] - dst_pos[tok], dim=-1)
++                pl = src if src_pl is None else src_pl[src]
++                if src_pl is not None:
++                    # one edge per (polygon, token), through the polygon's nearest point
++                    key = pl * dst_pos.shape[0] + tok
++                    first = _first_per_group(key, dist)
++                    src, tok, dist, pl = src[first], tok[first], dist[first], pl[first]
++                if max_degree:
++                    # keep the max_degree nearest tokens of each polygon
++                    rank = _rank_in_group(pl, dist)
++                    near = rank < max_degree
++                    src, tok, pl = src[near], tok[near], pl[near]
++                # order by polygon, then token, like the radius search
++                order = torch.argsort(pl * dst_pos.shape[0] + tok)
++                src, tok, pl = src[order], tok[order], pl[order]
++                pl_edges = torch.stack([pl, tok])
++                src_pos = src_pos_all[src]
++                src_head = src_head_all[src]
+ 
+         # pl rel
+-        rel_pos = pl_pos[pl_edges[0]] - dst_pos[pl_edges[1]]
++        rel_pos = src_pos - dst_pos[pl_edges[1]]
+         dist = torch.linalg.norm(rel_pos, dim=-1)
+         direction = angle_between_2d_vectors(
+             ctr_vector=dst_head_vec[pl_edges[1]], nbr_vector=rel_pos)
+-        rel_head = wrap_angle(pl_head[pl_edges[0]] - dst_head[pl_edges[1]])
++        rel_head = wrap_angle(src_head - dst_head[pl_edges[1]])
+ 
+         pl_rel = torch.stack([
+             dist,
+@@ -186,6 +236,34 @@ class RoadAttention(nn.Module):
+         return pl_edges, pl_rel
+ 
+ 
++def _sort_by_group(group, value):
++    """Indices sorting by group, then by value within each group."""
++    order = torch.argsort(value, stable=True)
++    return order[torch.argsort(group[order], stable=True)]
++
++
++def _first_per_group(group, value):
++    """Index of the smallest value in each group."""
++    idx = _sort_by_group(group, value)
++    g = group[idx]
++    first = torch.ones_like(g, dtype=torch.bool)
++    first[1:] = g[1:] != g[:-1]
++    return idx[first]
++
++
++def _rank_in_group(group, value):
++    """Rank of each value within its group, 0 for the smallest."""
++    idx = _sort_by_group(group, value)
++    g = group[idx]
++    pos = torch.arange(g.numel(), device=g.device)
++    start = torch.ones_like(g, dtype=torch.bool)
++    start[1:] = g[1:] != g[:-1]
++    group_start = torch.cummax(torch.where(start, pos, torch.zeros_like(pos)), dim=0).values
++    rank = torch.empty_like(pos)
++    rank[idx] = pos - group_start
++    return rank
++
++
+ class SocialAttention(nn.Module):
+     def __init__(self, hidden_dim, checkpoint=False):
+         super().__init__()
+diff --git a/modules/donut_net.py b/modules/donut_net.py
+index 29a554d..e8509c1 100644
+--- a/modules/donut_net.py
++++ b/modules/donut_net.py
+@@ -26,9 +26,12 @@ class DonutNet(nn.Module):
+             self, hidden_dim, t_per_tok, type_count, pos_params_per_dim,
+             over_predict, has_feature_input, has_feature_output,
+             order, repetitions, radius_r, radius_s, edge_limit, mode_config,
+-            checkpoint_social=False, state_input=False):
++            checkpoint_social=False, state_input=False,
++            road_edges='anchor', road_max_degree=None):
+         super().__init__()
+         self.edge_limit = edge_limit
++        self.road_edges = road_edges
++        self.road_max_degree = road_max_degree
+         if any([c not in 'trsm' for c in order]):
+             raise ValueError(f'only t, r, s and m are valid, not', order)
+         self.order = order
+@@ -66,7 +69,7 @@ class DonutNet(nn.Module):
+         self, x_pos, x_head, x_type, x_mask, x_batch, pred_step,
+         pl_x, pl_pos, pl_head, pl_batch,
+         proposed=None, past=None, feature_input=None,
+-        state_vel=None, state_mask=None,
++        state_vel=None, state_mask=None, map_pts=None,
+     ):
+         if past is not None:
+             past_temps, past_pos, past_head, past_mask = past
+@@ -106,7 +109,8 @@ class DonutNet(nn.Module):
+             edges_l, pl_rel = RoadAttention.create_edges(
+                 pl_pos, pl_head, pl_batch,
+                 tok_pos, tok_head, tok_mask, x_batch,
+-                self.radius_r)
++                self.radius_r, max_degree=self.road_max_degree,
++                mode=self.road_edges, map_pts=map_pts)
+         if 's' in self.order:
+             edges_s = SocialAttention.create_edges(
+                 tok_pos, tok_mask, x_batch, self.radius_s)
+diff --git a/predictors/donut_nll.py b/predictors/donut_nll.py
+index 4bb6a52..a472b17 100644
+--- a/predictors/donut_nll.py
++++ b/predictors/donut_nll.py
+@@ -76,6 +76,14 @@ class DonutNLL(pl.LightningModule):
+         checkpoint_social:
+             If ``True``, use activation checkpointing in every ``SocialAttention`` layer:
+             per-edge activations are recomputed during backward instead of stored.
++        road_edges:
++            ``anchor`` (released): road attention measures from each polygon's first point.
++            ``nearest_point``: a token connects to a polygon when any of its map points is
++            within ``dec_radius_r``, and measures from the nearest one.
++        road_max_degree:
++            ``None`` (released): at most 100 tokens per polygon, first in index order, masked
++            tokens dropped after the cap. ``N``: masked tokens dropped first, the ``N`` nearest
++            kept (``0``: no cap).
+         velocity_input:
+             If ``True``, the proposer also embeds each history token's measured
+             velocity at its last step (masked where that state was not observed).
+@@ -106,6 +114,8 @@ class DonutNLL(pl.LightningModule):
+         decay_epochs,
+         checkpoint_social=False,
+         velocity_input=0,
++        road_edges='anchor',
++        road_max_degree=None,
+         **_,
+     ):
+         super().__init__()
+@@ -121,6 +131,8 @@ class DonutNLL(pl.LightningModule):
+             'radius_s': dec_radius_s,
+             'edge_limit': edge_limit,
+             'checkpoint_social': checkpoint_social,
++            'road_edges': road_edges,
++            'road_max_degree': road_max_degree,
+         }
+ 
+         mode_config = {
+@@ -136,6 +148,7 @@ class DonutNLL(pl.LightningModule):
+         self.refine = refine
+         self.overpredict = overpredict
+         self.velocity_input = bool(velocity_input)
++        self.road_edges = road_edges
+ 
+         self.map_encoder = QCNetMapEncoder(
+             dataset=dataset,
+@@ -252,6 +265,14 @@ class DonutNLL(pl.LightningModule):
+         x_mask = x_mask.reshape(num_agents, 1, num_hist, self.t_per_tok)
+         x_type = x_type.reshape(num_agents, 1, 1)
+ 
++        map_pts = None
++        if self.road_edges == 'nearest_point':
++            pt_pl = torch.empty(inp['map_point']['num_nodes'], dtype=torch.long, device=pl_pos.device)
++            pt2pl = inp['map_point', 'to', 'map_polygon']['edge_index']
++            pt_pl[pt2pl[0]] = pt2pl[1]
++            map_pts = (inp['map_point']['position'][:, :2].contiguous(),
++                       inp['map_point']['orientation'].contiguous(), pt_pl)
++
+         hist_vel = hist_obs = None
+         if self.velocity_input:
+             # measured velocity at the last step of each history token, and whether
+@@ -275,6 +296,7 @@ class DonutNLL(pl.LightningModule):
+             pl_pos,
+             pl_head,
+             pl_batch,
++            map_pts=map_pts,
+             state_vel=None if hist_vel is None else hist_vel[:, :, :-1],
+             state_mask=None if hist_obs is None else hist_obs[:, :, :-1],
+         )
+@@ -291,6 +313,7 @@ class DonutNLL(pl.LightningModule):
+                 pl_pos,
+                 pl_head,
+                 pl_batch,
++                map_pts=map_pts,
+                 proposed=(xs['pos'], xs['head']),
+                 feature_input=xs['feats'],
+             )
+@@ -326,6 +349,7 @@ class DonutNLL(pl.LightningModule):
+                 pl_pos,
+                 pl_head,
+                 pl_batch,
++                map_pts=map_pts,
+                 past=proposer_past,
+                 **state_kw,
+             )
+@@ -354,6 +378,7 @@ class DonutNLL(pl.LightningModule):
+                     pl_pos,
+                     pl_head,
+                     pl_batch,
++                    map_pts=map_pts,
+                     proposed=(xs['pos'], xs['head']),
+                     past=refiner_past,
+                     feature_input=xs['feats'],
+@@ -624,4 +649,9 @@ class DonutNLL(pl.LightningModule):
+                  '(activation checkpointing). Saves GPU memory on crowded scenes; same results.',
+         )
+         parser.add_argument('--velocity_input', type=int, default=0)
++        parser.add_argument('--road_edges', type=str, default='anchor', choices=['anchor', 'nearest_point'])
++        parser.add_argument(
++            '--road_max_degree', type=int, default=None,
++            help='Tokens kept per map polygon in road attention, nearest first; 0 = no cap. '
++                 'Default: the released behaviour (first 100 in index order).')
+         return parent_parser
+diff --git a/sample_donut_nll.py b/sample_donut_nll.py
+index 0616f7c..b5cfc06 100644
+--- a/sample_donut_nll.py
++++ b/sample_donut_nll.py
+@@ -108,7 +108,7 @@ def get_newest_checkpoint_path(root, model_name):
+     return path
+ 
+ 
+-def load_model(root, model_name, epoch=None):
++def load_model(root, model_name, epoch=None, overrides=None):
+     print('Loading', model_name)
+     if epoch is None:
+         ckpt_path = get_newest_checkpoint_path(root, model_name)
+@@ -116,7 +116,10 @@ def load_model(root, model_name, epoch=None):
+         ckpt_path = root / model_name
+         ckpt_path = next(ckpt_path.glob(f'epoch={epoch}*'))
+     print('Loading', ckpt_path)
+-    model = DonutNLL.load_from_checkpoint(ckpt_path, map_location='cpu')
++    overrides = {k: v for k, v in (overrides or {}).items() if v is not None}
++    if overrides:
++        print('Overriding checkpoint settings:', overrides)
++    model = DonutNLL.load_from_checkpoint(ckpt_path, map_location='cpu', **overrides)
+     model = model.eval()
+     return model
+ 
+@@ -147,11 +150,12 @@ def build_sample_pickle(
+     split: str = 'val',
+     num_samples: int = 3000,
+     batch_size: int = 8,
++    overrides: Optional[dict] = None,
+ ) -> Path:
+     seed_all()
+     device = get_device()
+     apply_mps_workarounds()
+-    model = load_model(ckpt_root, model_name, epoch=epoch).to(device)
++    model = load_model(ckpt_root, model_name, epoch=epoch, overrides=overrides).to(device)
+     dataset = model.map_encoder.dataset
+ 
+     samples_steps = (29, 49, 79) if dataset == 'waymo' else (59,)
+@@ -254,6 +258,10 @@ def main() -> None:
+     parser.add_argument('--split', type=str, default='val')
+     parser.add_argument('--batch_size', type=int, default=8)
+     parser.add_argument('--num_samples', type=int, default=3000)
++    parser.add_argument('--road_edges', type=str, default=None, choices=['anchor', 'nearest_point'],
++                        help="Override the checkpoint's road edges (default: keep).")
++    parser.add_argument('--road_max_degree', type=int, default=None,
++                        help="Override the checkpoint's road-attention cap; 0 = no cap (default: keep).")
+     args = parser.parse_args()
+ 
+     build_sample_pickle(
+@@ -265,6 +273,7 @@ def main() -> None:
+         split=args.split,
+         num_samples=args.num_samples,
+         batch_size=args.batch_size,
++        overrides={'road_edges': args.road_edges, 'road_max_degree': args.road_max_degree},
+     )
+ 
+ 
+diff --git a/slurm/sample.sh b/slurm/sample.sh
+index a3e8989..a08c237 100755
+--- a/slurm/sample.sh
++++ b/slurm/sample.sh
+@@ -10,7 +10,8 @@
+ # Usage (from repo root): sbatch slurm/sample.sh [model_name]   (default: donut-nll)
+ # Writes $SAVE_DIR/<model_name>-val.pkl.
+ # Overrides (env): DATA_ROOT (reads $DATA_ROOT/waymo/processed/val; default data),
+-#                  SAVE_DIR (default samples), BATCH_SIZE (default 4).
++#                  SAVE_DIR (default samples), BATCH_SIZE (default 4),
++#                  SAMPLE_ARGS (extra sample_donut_nll.py arguments, e.g. --road_max_degree 0).
+ set -euo pipefail
+ 
+ ENV_DIR=${ENV_DIR:-$HOME/envs/donut}
+@@ -26,4 +27,4 @@ cd "$REPO_DIR"
+ export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
+ 
+ python sample_donut_nll.py "$MODEL" --data_root "${DATA_ROOT:-data}" --save_dir "${SAVE_DIR:-samples}" \
+-    --batch_size "${BATCH_SIZE:-4}"
++    --batch_size "${BATCH_SIZE:-4}" ${SAMPLE_ARGS:-}

@@ -1,0 +1,28 @@
+--- a/eval_waymo.py	2026-11-19 10:08:13
++++ b/eval_waymo.py	2026-11-19 10:08:13
+@@ -14,6 +14,7 @@
+ from __future__ import annotations
+ 
+ import argparse
++import os
+ from collections import defaultdict
+ from dataclasses import dataclass, field
+ from pathlib import Path
+@@ -507,6 +508,17 @@
+         ]
+ 
+         return float(np.mean(values)) if values else 0.0
++
++    if os.environ.get('H1_BUCKETS'):
++        # per agent type x horizon: AP averaged over trajectory types, as the overall mAP does
++        print('bucket         ' + ''.join(f'{m: >10}' for m in ('n', 'soft_map', 'map', 'miss_rate')))
++        for (agent_type, horizon), mb in sorted(miss_rate_buckets.items()):
++            def ap(buckets):
++                v = [_average_precision(b) for (t, h, _), b in buckets.items()
++                     if t == agent_type and h == horizon and b.confidences]
++                return float(np.mean(v)) if v else float('nan')
++            print(f'type{agent_type}@{horizon: <9}{mb.count: >10}{ap(soft_map_buckets): >10.4f}'
++                  f'{ap(map_buckets): >10.4f}{mb.mean(): >10.4f}')
+ 
+     return {
+         'soft_map': reduce_ap(soft_map_buckets),

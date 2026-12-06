@@ -1,0 +1,204 @@
+diff --git a/distributions/trajectory_distribution.py b/distributions/trajectory_distribution.py
+index 9f7d245..6a26879 100644
+--- a/distributions/trajectory_distribution.py
++++ b/distributions/trajectory_distribution.py
+@@ -142,7 +142,13 @@ class HeadingAlignedPositionDistribution:
+ 
+         return self.long_axis.log_prob(e_long) + self.lat_axis.log_prob(e_lat)
+ 
+-    def sample_t(self, t: int = -1, num_samples: int = 1) -> torch.Tensor:
++    def sample_t(
++        self,
++        t: int = -1,
++        num_samples: int = 1,
++        scale_long: torch.Tensor | None = None,
++        scale_lat: torch.Tensor | None = None,
++    ) -> torch.Tensor:
+         """Draw position samples for a single timestep.
+ 
+         Args:
+@@ -150,6 +156,9 @@ class HeadingAlignedPositionDistribution:
+                 Timestep index to sample.
+             num_samples:
+                 Number of samples to draw per agent and mode.
++            scale_long, scale_lat:
++                Optional per-agent multipliers ``[N]`` for the along-path and across-path
++                errors (the axes are zero-centred, so this scales their spread).
+ 
+         Returns:
+             Global position samples with shape ``[N, K, num_samples, 2]``.
+@@ -160,6 +169,10 @@ class HeadingAlignedPositionDistribution:
+         e_lat = self.lat_axis.sample((S,))
+         e_long = e_long[..., t]
+         e_lat = e_lat[..., t]
++        if scale_long is not None:
++            e_long = e_long * scale_long[None, :, None]
++        if scale_lat is not None:
++            e_lat = e_lat * scale_lat[None, :, None]
+ 
+         mu_last = self.loc[..., t, :]
+ 
+@@ -230,6 +243,8 @@ class TrajectoryDistribution:
+         self,
+         t: int = -1,
+         num_samples: int = 1,
++        calib: dict | None = None,
++        heading: str = 'mean',
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         """Draw position and heading samples for a single timestep.
+ 
+@@ -243,6 +258,14 @@ class TrajectoryDistribution:
+             num_samples:
+                 Number of samples to draw per agent, and per mode if ``per_mode`` is
+                 ``True``.
++            calib:
++                Optional per-agent calibration for this timestep: ``T`` (mode-weight
++                temperature), ``long`` and ``lat`` (spread multipliers), each ``[N]``.
++                Modes are drawn from ``softmax(logits / T)``. All ones (or ``None``)
++                reproduces the uncalibrated draw exactly.
++            heading:
++                ``mean`` gives every sample its mode's mean heading; ``vonmises`` draws
++                it from the mode's predicted von Mises at this timestep.
+ 
+         Returns:
+             A tuple ``(pos, head)``, where ``pos`` has shape ``[N, num_samples, 2]`` and
+@@ -252,20 +275,31 @@ class TrajectoryDistribution:
+             ValueError:
+                 If the mode-probability tensor has an unsupported number of dimensions.
+         """
+-        pos = self.position.sample_t(t, num_samples)
++        calib = {k: v for k, v in (calib or {}).items() if not torch.all(v == 1)}
++        pos = self.position.sample_t(t, num_samples, calib.get('long'), calib.get('lat'))
+         head = self.heading.loc[:, :, t]
+         head = head.unsqueeze(2).repeat(1, 1, num_samples)
+ 
+         N, _, S, _ = pos.shape
+         if self.pi.dim() == 2:
++            logits_t = self.logits
+             pi_last = self.pi
+         elif self.pi.dim() == 3:
++            logits_t = self.logits[:, :, t]
+             pi_last = self.pi[:, :, t]
+         else:
+             raise ValueError(f'Unsupported pi shape: {self.pi.shape}')
++        if 'T' in calib:
++            pi_last = torch.softmax(logits_t / calib['T'][:, None], dim=1)
+ 
+         cat = Categorical(probs=pi_last)
+         mode_idx = cat.sample((S,))
++        if heading == 'vonmises':
++            # drawn after the modes, so mean and von Mises headings share positions and modes
++            vm = torch.distributions.VonMises(self.heading.loc[:, :, t], self.heading.concentration[:, :, t])
++            head = vm.sample((S,)).permute(1, 2, 0)
++        elif heading != 'mean':
++            raise ValueError(f'Unknown heading sampling: {heading}')
+         n_idx = torch.arange(N, device=pos.device)[:, None]
+         s_idx = torch.arange(S, device=pos.device)[None, :]
+         pos = pos[n_idx, mode_idx.T, s_idx]
+diff --git a/sample_donut_nll.py b/sample_donut_nll.py
+index 4682033..0ff245c 100644
+--- a/sample_donut_nll.py
++++ b/sample_donut_nll.py
+@@ -18,6 +18,7 @@ os.environ.setdefault('PYTORCH_ENABLE_MPS_FALLBACK', '1')
+ 
+ import argparse
+ import io
++import json
+ import pickle
+ import zlib
+ from itertools import compress
+@@ -38,6 +39,24 @@ torch.set_grad_enabled(False)
+ 
+ # Number of naive (model-mode) predictions per agent that Waymo scoring accepts.
+ NAIVE_MODES = 6
++# Waymo object types of the scored agents, as used for per-type calibration
++CALIB_TYPES = {1: 'vehicle', 2: 'pedestrian', 3: 'cyclist'}
++
++
++def load_calib(path):
++    """Calibration file: {"<step>": {"all": {"T": .., "long": .., "lat": ..}, "vehicle": {..}, ...}}.
++    Per-type entries are optional and fall back to "all"; missing values default to 1."""
++    with open(path) as f:
++        raw = json.load(f)
++    return {int(step): {k: {p: float(v.get(p, 1.0)) for p in ('T', 'long', 'lat')} for k, v in by_type.items()}
++            for step, by_type in raw.items()}
++
++
++def calib_for(calib, step, agent_types, device):
++    """Per-agent T / long / lat tensors for one sampled step."""
++    by_type = calib[step]
++    rows = [by_type.get(CALIB_TYPES.get(int(t), 'all'), by_type['all']) for t in agent_types]
++    return {p: torch.tensor([r[p] for r in rows], dtype=torch.float32, device=device) for p in ('T', 'long', 'lat')}
+ 
+ 
+ def pack_npy(a: np.ndarray, *, compress=True) -> bytes:
+@@ -152,6 +171,8 @@ def build_sample_pickle(
+     batch_size: int = 8,
+     overrides: Optional[dict] = None,
+     seed: int = 0,
++    calib_path: Optional[str] = None,
++    sample_heading: str = 'mean',
+ ) -> Path:
+     seed_all(seed)
+     device = get_device()
+@@ -160,6 +181,10 @@ def build_sample_pickle(
+     dataset = model.map_encoder.dataset
+ 
+     samples_steps = (29, 49, 79) if dataset == 'waymo' else (59,)
++    calib = load_calib(calib_path) if calib_path else None
++    if calib is not None:
++        print('Calibration:', json.dumps({s: calib[s] for s in samples_steps}))
++    print('Sample heading:', sample_heading)
+ 
+     epoch_str = f'-epoch_{epoch}' if epoch else ''
+     output_path = save_dir / f'{model_name}{epoch_str}-{split}.pkl'
+@@ -188,6 +213,7 @@ def build_sample_pickle(
+             pi = pi[:, :, -1]
+         pos_mean = pred.position_mean.detach().cpu()
+ 
++        agent_types = batch['agent']['type'][eval_mask].cpu()
+         flat_ids = [x for xs in batch['agent']['id'] for x in xs]
+         agent_ids = [_safe_str(a) for a in compress(flat_ids, eval_mask)]
+         batch_ids = batch['agent']['batch'][eval_mask].cpu()
+@@ -202,6 +228,10 @@ def build_sample_pickle(
+             scene_pi = pi[scene_mask]
+             scene_pos_mean = pos_mean[scene_mask]
+             scene_agent_ids = list(compress(agent_ids, scene_mask))
++            scene_calib = None
++            if calib is not None:
++                scene_types = agent_types[scene_mask].tolist()
++                scene_calib = {step: calib_for(calib, step, scene_types, device) for step in samples_steps}
+ 
+             scene_samples = {}
+             horizon = scene_pos_mean.shape[2]
+@@ -212,7 +242,10 @@ def build_sample_pickle(
+ 
+                 for step in samples_steps:
+                     step_idx = _normalize_step(step, horizon)
+-                    step_pos, step_head = scene_pred.sample_t(step_idx, num_samples)
++                    step_pos, step_head = scene_pred.sample_t(
++                        step_idx, num_samples,
++                        calib=None if scene_calib is None else scene_calib[step],
++                        heading=sample_heading)
+                     step_pos = step_pos.detach().cpu()
+                     step_head = _normalize_heading_samples(step_head.detach().cpu())
+ 
+@@ -261,6 +294,9 @@ def main() -> None:
+     parser.add_argument('--num_samples', type=int, default=3000)
+     parser.add_argument('--seed', type=int, default=0,
+                         help='Random seed for the sample draw (default 0, as before).')
++    parser.add_argument('--calib', type=str, default=None,
++                        help='JSON calibration (mode-weight temperature, spread multipliers per step).')
++    parser.add_argument('--sample_heading', type=str, default='mean', choices=['mean', 'vonmises'])
+     parser.add_argument('--road_edges', type=str, default=None, choices=['anchor', 'nearest_point'],
+                         help="Override the checkpoint's road edges (default: keep).")
+     parser.add_argument('--road_max_degree', type=int, default=None,
+@@ -278,6 +314,8 @@ def main() -> None:
+         batch_size=args.batch_size,
+         overrides={'road_edges': args.road_edges, 'road_max_degree': args.road_max_degree},
+         seed=args.seed,
++        calib_path=args.calib,
++        sample_heading=args.sample_heading,
+     )
+ 
+ 

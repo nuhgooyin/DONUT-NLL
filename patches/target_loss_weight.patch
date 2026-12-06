@@ -1,0 +1,103 @@
+diff --git a/distributions/trajectory_distribution.py b/distributions/trajectory_distribution.py
+index 3baed39..6bde5f9 100644
+--- a/distributions/trajectory_distribution.py
++++ b/distributions/trajectory_distribution.py
+@@ -431,6 +431,7 @@ class TrajectoryDistribution:
+         pos: torch.Tensor,
+         head: torch.Tensor,
+         mask: torch.Tensor,
++        weight: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+         """Compute the negative log likelihood of ground-truth trajectories.
+ 
+@@ -441,6 +442,9 @@ class TrajectoryDistribution:
+                 Ground-truth headings with shape ``[N, T]``.
+             mask:
+                 Validity mask with shape ``[N, T]``.
++            weight:
++                Optional per-agent weights ``[N]``: the result is the weighted mean over agents,
++                ``sum(w * nll) / sum(w)``. ``None`` keeps the plain mean.
+ 
+         Returns:
+             Mean negative log likelihood over agents.
+@@ -462,6 +466,8 @@ class TrajectoryDistribution:
+ 
+             lp_mode = lp.sum(dim=-1)
+             log_mix = torch.logsumexp(log_w + lp_mode, dim=1)
++            if weight is not None:
++                return -(log_mix * weight).sum() / weight.sum()
+             return -log_mix.mean()
+ 
+         elif logits.dim() == 3:
+@@ -472,6 +478,8 @@ class TrajectoryDistribution:
+             log_mix_t = log_mix_t * mask
+             loglik = log_mix_t.sum(dim=-1)
+ 
++            if weight is not None:
++                return -(loglik * weight).sum() / weight.sum()
+             return -loglik.mean()
+ 
+         else:
+diff --git a/predictors/donut_nll.py b/predictors/donut_nll.py
+index a472b17..0a084be 100644
+--- a/predictors/donut_nll.py
++++ b/predictors/donut_nll.py
+@@ -67,6 +67,9 @@ class DonutNLL(pl.LightningModule):
+             ``step_nll``.
+         target_loss_only:
+             If ``True``, compute the loss only for target agents.
++        target_loss_weight:
++            Weight of each target agent's NLL relative to the other agents (weight 1); the loss is
++            the weighted mean over agents, so its scale is kept. ``1`` is the released loss.
+         lr:
+             Initial learning rate for AdamW.
+         weight_decay:
+@@ -114,6 +117,7 @@ class DonutNLL(pl.LightningModule):
+         decay_epochs,
+         checkpoint_social=False,
+         velocity_input=0,
++        target_loss_weight=1.0,
+         road_edges='anchor',
+         road_max_degree=None,
+         **_,
+@@ -205,6 +209,7 @@ class DonutNLL(pl.LightningModule):
+         )
+         self.loss_type = loss_type
+         self.target_loss_only = target_loss_only
++        self.target_loss_weight = float(target_loss_weight)
+ 
+         self.lr = lr
+         self.weight_decay = weight_decay
+@@ -482,6 +487,14 @@ class DonutNLL(pl.LightningModule):
+         if self.target_loss_only:
+             pred_mask = pred_mask & (data['agent']['category'][:, None] > 0)
+ 
++        # per-agent loss weights: target_loss_weight for the scored agents, 1 for the others
++        weight = None
++        if self.target_loss_weight != 1.0:
++            if self.loss_type == 'wta':
++                raise NotImplementedError('target_loss_weight is only implemented for traj_nll / step_nll')
++            weight = torch.where(data['agent']['category'] > 0,
++                                 self.target_loss_weight, 1.0).to(gt_pos.dtype)
++
+         total_loss = 0
+         if self.loss_type == 'wta':
+             best_mode = None
+@@ -501,7 +514,7 @@ class DonutNLL(pl.LightningModule):
+                 for overp_i, traj_distr in enumerate(traj_distrs_net):
+                     s = overp_i * self.t_per_tok
+                     loss = traj_distr.nll(
+-                        gt_pos[:, s:], gt_head[:, s:], pred_mask[:, s:]
++                        gt_pos[:, s:], gt_head[:, s:], pred_mask[:, s:], weight=weight
+                     )
+                     total_loss += loss
+         else:
+@@ -639,6 +652,8 @@ class DonutNLL(pl.LightningModule):
+         )
+         parser.add_argument('--loss_type', type=str, default='step_nll')
+         parser.add_argument('--target_loss_only', action='store_true')
++        parser.add_argument('--target_loss_weight', type=float, default=1.0,
++                            help='Weight of target agents in the loss relative to others (weighted mean).')
+         parser.add_argument('--lr', type=float, default=5e-4)
+         parser.add_argument('--acc_batch_size', type=int, default=64)
+         parser.add_argument('--weight_decay', type=float, default=1e-4)

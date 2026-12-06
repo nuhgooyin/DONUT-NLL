@@ -1,0 +1,192 @@
+diff --git a/distributions/trajectory_distribution.py b/distributions/trajectory_distribution.py
+index 6a26879..3baed39 100644
+--- a/distributions/trajectory_distribution.py
++++ b/distributions/trajectory_distribution.py
+@@ -14,7 +14,7 @@
+ import math
+ 
+ import torch
+-from torch.distributions import Categorical
++from torch.distributions import Categorical, Gamma
+ 
+ from distributions import (
+     Gaussian,
+@@ -306,6 +306,77 @@ class TrajectoryDistribution:
+         head = head[n_idx, mode_idx.T, s_idx]
+         return pos, head
+ 
++    def sample_t_paired(
++        self,
++        t: int,
++        num_samples: int,
++        variants: list[tuple[dict | None, str]],
++    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
++        """Draw position and heading samples for several calibrations from one set of random numbers.
++
++        The random numbers are drawn once: a uniform per sample for the mode choice, standard
++        generalized-Gaussian noise per sample, mode and axis, and (if any variant asks for it) a von
++        Mises heading per sample and mode. Each variant then picks its modes by passing the uniforms
++        through its own cumulative mode weights (``softmax(logits / T)``) and scales the noise by its
++        spread multipliers, so variants differ only by their calibration. Generalized-Gaussian
++        position families only.
++
++        Args:
++            t: Timestep index to sample.
++            num_samples: Number of samples per agent.
++            variants: ``(calib, heading)`` per variant; ``calib`` as in ``sample_t`` (per-agent
++                ``T``, ``long``, ``lat``) or ``None``; ``heading`` is ``mean`` or ``vonmises``.
++
++        Returns:
++            ``(pos [N, S, 2], head [N, S])`` per variant.
++        """
++        P = self.position
++        if not isinstance(P.long_axis, GeneralizedGaussian):
++            raise NotImplementedError('paired sampling supports generalized-Gaussian positions only')
++        S = int(num_samples)
++        N, K = self.logits.shape[:2]
++        dev = P.loc.device
++
++        def std_noise(axis):   # sign * Gamma(1/p)^(1/p): the axis's sample with scale 1
++            p = axis.shape[:, :, t]
++            g = Gamma(concentration=1.0 / p, rate=torch.ones_like(p)).sample((S,))
++            sign = torch.randint(0, 2, size=g.shape, device=dev, dtype=torch.int8).to(g.dtype) * 2.0 - 1.0
++            return sign * torch.pow(g, 1.0 / p)                                   # [S, N, K]
++
++        z_long, z_lat = std_noise(P.long_axis), std_noise(P.lat_axis)
++        u = torch.rand(S, N, device=dev)
++        vm = None
++        if any(h == 'vonmises' for _, h in variants):
++            vm = torch.distributions.VonMises(
++                self.heading.loc[:, :, t], self.heading.concentration[:, :, t]).sample((S,))
++        logits_t = self.logits[:, :, t] if self.logits.dim() == 3 else self.logits
++        scale_long, scale_lat = P.long_axis.scale[:, :, t], P.lat_axis.scale[:, :, t]
++        loc, head_pos, head_mean = P.loc[:, :, t], P.heading[:, :, t], self.heading.loc[:, :, t]
++        n_idx = torch.arange(N, device=dev)[None, :]
++        ones = torch.ones(N, device=dev)
++
++        out = []
++        for calib, heading in variants:
++            c = calib or {}
++            T, m_long, m_lat = c.get('T', ones), c.get('long', ones), c.get('lat', ones)
++            pi = torch.softmax(logits_t / T[:, None], dim=1)
++            cdf = torch.cumsum(pi, dim=1)
++            mode = (u[:, :, None] >= cdf[None, :, :]).sum(-1).clamp(max=K - 1)   # [S, N]
++            e_long = z_long[torch.arange(S, device=dev)[:, None], n_idx, mode] * scale_long[n_idx, mode] * m_long[None, :]
++            e_lat = z_lat[torch.arange(S, device=dev)[:, None], n_idx, mode] * scale_lat[n_idx, mode] * m_lat[None, :]
++            h = head_pos[n_idx, mode]
++            dx = e_long * torch.cos(h) - e_lat * torch.sin(h)
++            dy = e_long * torch.sin(h) + e_lat * torch.cos(h)
++            pos = loc[n_idx, mode] + torch.stack([dx, dy], dim=-1)                  # [S, N, 2]
++            if heading == 'vonmises':
++                hd = vm[torch.arange(S, device=dev)[:, None], n_idx, mode]
++            elif heading == 'mean':
++                hd = head_mean[n_idx, mode]
++            else:
++                raise ValueError(f'Unknown heading sampling: {heading}')
++            out.append((pos.permute(1, 0, 2).contiguous(), hd.T.contiguous()))
++        return out
++
+     def log_prob(
+         self,
+         pos: torch.Tensor,
+diff --git a/sample_donut_nll.py b/sample_donut_nll.py
+index 0ff245c..ce71953 100644
+--- a/sample_donut_nll.py
++++ b/sample_donut_nll.py
+@@ -173,6 +173,7 @@ def build_sample_pickle(
+     seed: int = 0,
+     calib_path: Optional[str] = None,
+     sample_heading: str = 'mean',
++    variants_path: Optional[str] = None,
+ ) -> Path:
+     seed_all(seed)
+     device = get_device()
+@@ -190,6 +191,17 @@ def build_sample_pickle(
+     output_path = save_dir / f'{model_name}{epoch_str}-{split}.pkl'
+     output_path.parent.mkdir(parents=True, exist_ok=True)
+ 
++    # Paired variants: one forward pass, one set of random numbers, one output file per variant
++    # (<save_dir>/<variant>/<model>-<split>.pkl, ':' in names replaced by '-').
++    variants = None
++    if variants_path:
++        with open(variants_path) as f:
++            spec = json.load(f)
++        variants = {name: (load_calib(v['calib']) if v.get('calib') else None, v.get('heading', 'mean'))
++                    for name, v in spec.items()}
++        print('Paired variants:', json.dumps(spec))
++        variant_dbs = {name: {} for name in variants}
++
+     loader = get_dataloader(data_root, dataset, batch_size=batch_size, split=split)
+ 
+     total_scenes = 0
+@@ -233,8 +245,35 @@ def build_sample_pickle(
+                 scene_types = agent_types[scene_mask].tolist()
+                 scene_calib = {step: calib_for(calib, step, scene_types, device) for step in samples_steps}
+ 
+-            scene_samples = {}
+             horizon = scene_pos_mean.shape[2]
++            if variants is not None:
++                scene_types = agent_types[scene_mask].tolist()
++                drawn = {}   # step -> [(pos [N, S, 2], head [N, S]) per variant]
++                for step in samples_steps:
++                    step_idx = _normalize_step(step, horizon)
++                    spec_t = [(None if c is None else calib_for(c, step, scene_types, device), h)
++                              for c, h in variants.values()]
++                    drawn[step] = [(p_.detach().cpu(), _normalize_heading_samples(h_.detach().cpu()))
++                                   for p_, h_ in scene_pred.sample_t_paired(step_idx, num_samples, spec_t)]
++                for agent_idx, agent_id in enumerate(scene_agent_ids):
++                    naive_pos = np.stack([scene_pos_mean[agent_idx, :, _normalize_step(st, horizon), :].numpy()
++                                          for st in samples_steps], axis=1)
++                    naive_pi = scene_pi[agent_idx].numpy()
++                    if naive_pi.shape[0] > NAIVE_MODES:
++                        keep = np.argsort(-naive_pi, kind='stable')[:NAIVE_MODES]
++                        naive_pos, naive_pi = naive_pos[keep], naive_pi[keep]
++                    naive = {'naive_pos': pack_npy(naive_pos), 'naive_pi': pack_npy(naive_pi)}
++                    for vi, name in enumerate(variants):
++                        variant_dbs[name].setdefault(scene_key, {})[agent_id] = {
++                            'samples_pos': pack_npy(np.stack([drawn[st][vi][0][agent_idx].numpy() for st in samples_steps], axis=1)),
++                            'samples_head': pack_npy(np.stack([drawn[st][vi][1][agent_idx].numpy() for st in samples_steps], axis=1)),
++                            **naive,
++                        }
++                total_scenes += 1
++                total_agents += len(scene_agent_ids)
++                continue
++
++            scene_samples = {}
+             for agent_idx, agent_id in enumerate(scene_agent_ids):
+                 sample_pos_steps = []
+                 sample_head_steps = []
+@@ -273,6 +312,15 @@ def build_sample_pickle(
+             total_scenes += 1
+             total_agents += len(scene_agent_ids)
+ 
++    if variants is not None:
++        for name, db in variant_dbs.items():
++            path = save_dir / name.replace(':', '-') / output_path.name
++            path.parent.mkdir(parents=True, exist_ok=True)
++            with open(path, 'wb') as f:
++                pickle.dump(db, f)
++            print(f'Saved {total_scenes} scenes / {total_agents} agents to {path}')
++        return output_path
++
+     with open(output_path, 'wb') as f:
+         pickle.dump(samples_db, f)
+ 
+@@ -297,6 +345,9 @@ def main() -> None:
+     parser.add_argument('--calib', type=str, default=None,
+                         help='JSON calibration (mode-weight temperature, spread multipliers per step).')
+     parser.add_argument('--sample_heading', type=str, default='mean', choices=['mean', 'vonmises'])
++    parser.add_argument('--variants', type=str, default=None,
++                        help='JSON {name: {"calib": path or null, "heading": mean|vonmises}}: paired sampling, '
++                             'one forward pass and one set of random numbers for all variants.')
+     parser.add_argument('--road_edges', type=str, default=None, choices=['anchor', 'nearest_point'],
+                         help="Override the checkpoint's road edges (default: keep).")
+     parser.add_argument('--road_max_degree', type=int, default=None,
+@@ -316,6 +367,7 @@ def main() -> None:
+         seed=args.seed,
+         calib_path=args.calib,
+         sample_heading=args.sample_heading,
++        variants_path=args.variants,
+     )
+ 
+ 
