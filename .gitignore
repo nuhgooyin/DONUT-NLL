@@ -218,3 +218,18 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local data, checkpoints and run outputs: the Waymo data and checkpoints are licence-restricted
+data/
+data_*/
+data_manifests/
+ckpts/
+csv_logs/
+slurm_logs/
+samples/
+smoke/
+bench/
+presentation/
+.venv*/
+.DS_Store
+experiments/*/jobs*.txt
