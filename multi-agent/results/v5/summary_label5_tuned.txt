@@ -1,0 +1,37 @@
+Run: label5_tuned   features used: 52
+Tune half: 7314 pairs (261936 rows used for training, 10.3% of them are hits)
+Report half: 7259 pairs
+
+[lgbm] choosing settings with 5-fold cross-validation on the tune half...
+  leaves=31, trees=300, lr=0.05, min_child=50 cross-validated 5 s miss rate = 0.3293   (standard rule on the same folds: 0.2896)
+      +rule, by beta: 0: 0.2896, 0.03: 0.2879, 0.1: 0.2866, 0.3: 0.2837, 1: 0.2822, 3: 0.2868
+  leaves=15, trees=300, lr=0.05, min_child=50 cross-validated 5 s miss rate = 0.3262   (standard rule on the same folds: 0.2896)
+      +rule, by beta: 0: 0.2896, 0.03: 0.2888, 0.1: 0.2870, 0.3: 0.2848, 1: 0.2824, 3: 0.2871
+  leaves=63, trees=300, lr=0.05, min_child=50 cross-validated 5 s miss rate = 0.3306   (standard rule on the same folds: 0.2896)
+      +rule, by beta: 0: 0.2896, 0.03: 0.2884, 0.1: 0.2862, 0.3: 0.2823, 1: 0.2800, 3: 0.2859
+  leaves=31, trees=600, lr=0.03, min_child=50 cross-validated 5 s miss rate = 0.3310   (standard rule on the same folds: 0.2896)
+      +rule, by beta: 0: 0.2896, 0.03: 0.2885, 0.1: 0.2863, 0.3: 0.2842, 1: 0.2841, 3: 0.2888
+  leaves=31, trees=150, lr=0.1, min_child=50 cross-validated 5 s miss rate = 0.3286   (standard rule on the same folds: 0.2896)
+      +rule, by beta: 0: 0.2896, 0.03: 0.2877, 0.1: 0.2864, 0.3: 0.2827, 1: 0.2807, 3: 0.2868
+  leaves=31, trees=300, lr=0.05, min_child=200 cross-validated 5 s miss rate = 0.3292   (standard rule on the same folds: 0.2896)
+      +rule, by beta: 0: 0.2896, 0.03: 0.2884, 0.1: 0.2867, 0.3: 0.2827, 1: 0.2811, 3: 0.2859
+  chosen: model alone [leaves=15, trees=300, lr=0.05, min_child=50]; lgbm+rule [leaves=63, trees=300, lr=0.05, min_child=50], beta = 1
+  wrote /scratch/nuhgoyin/multiagent-runs/results_v5/picks_lgbm_label5_tuned.csv
+  wrote /scratch/nuhgoyin/multiagent-runs/results_v5/picks_lgbm+rule_label5_tuned.csv
+
+Report-half joint miss rate (lower is better):
+picker                3 s      5 s      8 s
+standard rule       0.195    0.301    0.399
+lgbm                0.255    0.339    0.467
+lgbm+rule           0.200    0.289    0.399
+best of 36          0.085    0.139    0.191
+
+Share of the gap (standard rule -> best of 36) closed:
+lgbm               -55.1%   -23.7%   -32.5%
+lgbm+rule           -4.7%     7.5%     0.2%
+
+5 s miss rate by pair type (report half):
+pair type             pairs  standard rule           lgbm      lgbm+rule  best of 36
+cyclist-vehicle         526          0.481          0.515          0.479       0.264
+pedestrian-vehicle     1019          0.318          0.381          0.304       0.168
+vehicle-vehicle        5670          0.281          0.315          0.268       0.123
