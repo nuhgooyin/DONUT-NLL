@@ -1,0 +1,51 @@
+Run: label3_no-samemode_tuned   features used: 52
+Tune half: 7314 pairs (262764 rows used for training, 13.4% of them are hits)
+Report half: 7259 pairs
+
+[lgbm] choosing settings with 5-fold cross-validation on the tune half...
+  leaves=31, trees=300, lr=0.05, min_child=50 cross-validated 3 s miss rate = 0.2466   (standard rule on the same folds: 0.1967)
+      +rule, by beta: 0: 0.1967, 0.03: 0.1965, 0.1: 0.1959, 0.3: 0.1919, 1: 0.1907, 3: 0.2003
+  leaves=15, trees=300, lr=0.05, min_child=50 cross-validated 3 s miss rate = 0.2462   (standard rule on the same folds: 0.1967)
+      +rule, by beta: 0: 0.1967, 0.03: 0.1966, 0.1: 0.1948, 0.3: 0.1925, 1: 0.1915, 3: 0.1985
+  leaves=63, trees=300, lr=0.05, min_child=50 cross-validated 3 s miss rate = 0.2454   (standard rule on the same folds: 0.1967)
+      +rule, by beta: 0: 0.1967, 0.03: 0.1963, 0.1: 0.1946, 0.3: 0.1921, 1: 0.1913, 3: 0.2025
+  leaves=31, trees=600, lr=0.03, min_child=50 cross-validated 3 s miss rate = 0.2413   (standard rule on the same folds: 0.1967)
+      +rule, by beta: 0: 0.1967, 0.03: 0.1965, 0.1: 0.1948, 0.3: 0.1911, 1: 0.1915, 3: 0.1987
+  leaves=31, trees=150, lr=0.1, min_child=50 cross-validated 3 s miss rate = 0.2472   (standard rule on the same folds: 0.1967)
+      +rule, by beta: 0: 0.1967, 0.03: 0.1963, 0.1: 0.1948, 0.3: 0.1935, 1: 0.1918, 3: 0.2002
+  leaves=31, trees=300, lr=0.05, min_child=200 cross-validated 3 s miss rate = 0.2441   (standard rule on the same folds: 0.1967)
+      +rule, by beta: 0: 0.1967, 0.03: 0.1962, 0.1: 0.1950, 0.3: 0.1921, 1: 0.1909, 3: 0.1991
+  chosen: model alone [leaves=31, trees=600, lr=0.03, min_child=50]; lgbm+rule [leaves=31, trees=300, lr=0.05, min_child=50], beta = 1
+  cross-validated 3 s miss rate of the chosen lgbm+rule: 0.1907   (standard rule: 0.1967)
+  wrote /scratch/nuhgoyin/multiagent-runs/results_v5_rerun/picks_lgbm_label3_no-samemode_tuned.csv
+  wrote /scratch/nuhgoyin/multiagent-runs/results_v5_rerun/picks_lgbm+rule_label3_no-samemode_tuned.csv
+  training 3 s miss rate of the chosen lgbm+rule (tune half, the pairs it was trained on): 0.1637
+
+Report-half joint miss rate (lower is better):
+picker                3 s      5 s      8 s
+standard rule       0.195    0.301    0.399
+lgbm                0.250    0.378    0.492
+lgbm+rule           0.193    0.305    0.405
+best of 36          0.085    0.139    0.191
+
+Share of the gap (standard rule -> best of 36) closed:
+lgbm               -51.0%   -47.5%   -44.6%
+lgbm+rule            1.5%    -2.4%    -2.7%
+
+3 s miss rate by pair type (report half):
+pair type             pairs  standard rule           lgbm      lgbm+rule  best of 36
+cyclist-vehicle         536          0.386          0.437          0.397       0.187
+pedestrian-vehicle     1029          0.217          0.273          0.215       0.108
+vehicle-vehicle        5673          0.172          0.228          0.169       0.072
+
+Training vs. validation vs. test error (3 s miss rate, lower is better):
+  training = tune half, scored by the final picker that was trained on all of it
+  cross-val = 5-fold cross-validation on the tune half (each fold scored by a picker that never saw it)
+  report = the held-out report half
+picker            training  cross-val   report
+standard rule       0.1967     0.1967   0.1945   (no training: the same rule everywhere)
+lgbm+rule           0.1637     0.1907   0.1928
+
+Timing (wall-clock seconds; 8 CPUs available, no GPU; scikit-learn 1.8.0, LightGBM 4.5.0):
+  loading the table and adding the within-pair features: 3.8 s
+  lgbm: choosing settings (30 cross-validation fits): 87.9 s; final training on the tune half: 2.8 s; picking the top 6 for 7259 report pairs: 0.47 s (0.064 ms per pair)

@@ -54,10 +54,16 @@ Note that without using the grader, we do a sanity check using the label columns
 rates at 3/5/8 s for the standard rule, each model and the best of 36, how much of the gap each model closes, and the miss
 rate by pair type at the label time.
 
+It also prints the training error next to the validation and test error: for each "+rule" picker, the miss rate at
+the label time on the tune half it was trained on (training), on the cross-validation folds (cross-val) and on the
+report half (report). Finally, it prints how long each step took (loading the table, choosing settings, the final
+training and picking the top 6 for the report half), and how many CPUs were available.
+
 Keep in mind that everything is printed and also saved to <out_folder>/summary_<tag>.txt.
 """
 import argparse
 import os
+import time
 
 import numpy as np
 import pandas as pd
@@ -72,6 +78,24 @@ try:
     from lightgbm import LGBMRanker
 except ImportError:
     LGBMRanker = None
+
+
+def versions():
+    """Library versions, for the timing note."""
+    import sklearn
+    text = f'scikit-learn {sklearn.__version__}'
+    if LGBMRanker is not None:
+        import lightgbm
+        text += f', LightGBM {lightgbm.__version__}'
+    return text
+
+
+def cpus_available():
+    """CPUs this process may use (on Slurm: the ones allocated to the job)."""
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:
+        return os.cpu_count()
 
 TIMES = ['3', '5', '8']
 FEATURE_GROUPS = {
@@ -277,7 +301,9 @@ def main():
         print(text, flush=True)
         lines.append(text)
 
+    start = time.perf_counter()
     df = load(args.features)
+    timings = {'load': time.perf_counter() - start}
     missing = [c for c in features if c not in df.columns]
     if missing:  # e.g. a table built before the motion features existed, or without naive.pkl
         features = [c for c in features if c in df.columns]
@@ -293,6 +319,7 @@ def main():
     rule_report = rule_score(report)
     picked = {'standard rule': top6_index(report, report['product'].to_numpy())}
     learned = []
+    train_err, cv_err, cv_rule = {}, {}, {}
     for kind in args.models:
         say(f'\n[{kind}] choosing settings with 5-fold cross-validation on the tune half...')
         if kind in ('lr', 'rank'):
@@ -302,11 +329,13 @@ def main():
         else:
             settings = [1.0]
         cv = {}
+        start = time.perf_counter()
         for i, c in enumerate(settings):
             cv[i] = cross_validate(tune, features, args.label, kind, c, betas)
             m, r, blend = cv[i]
             say(f'  {describe(kind, c)} cross-validated {args.label} s miss rate = {m:.4f}   (standard rule on the same folds: {r:.4f})')
             say('      +rule, by beta: ' + ', '.join(f'{b:g}: {v:.4f}' for b, v in blend.items()))
+        timings[f'{kind} cv'] = (time.perf_counter() - start, 5 * len(settings))
         i_model = min(cv, key=lambda i: cv[i][0])
         i_blend, beta = min(((i, b) for i in cv for b in betas), key=lambda ib: (cv[ib[0]][2][ib[1]], ib[1]))
         c_model, c_blend = settings[i_model], settings[i_blend]
@@ -319,7 +348,9 @@ def main():
         if beta == 0:
             say('   (beta = 0 means the standard rule itself)')
 
+        start = time.perf_counter()
         scorer = Scorer(kind, c_model).fit(train[features], train[f'hit{args.label}'], train['pair'])
+        fit_model = time.perf_counter() - start
         m = scorer.margin(report[features])
         path = os.path.join(args.out_folder, f'picks_{kind}_{tag}.csv')
         picked[kind] = write_picks(report, sigmoid(m), path)
@@ -327,11 +358,24 @@ def main():
         if kind in ('lr', 'rank'):  # which features push the score up or down (scaled units)
             say(f'  biggest {kind} weights: '
                 + ', '.join(f'{k} {v:+.2f}' for k, v in scorer.weights(features).head(8).items()))
+        blend, fit_blend = scorer, fit_model
         if i_blend != i_model:
-            m = Scorer(kind, c_blend).fit(train[features], train[f'hit{args.label}'], train['pair']).margin(report[features])
+            start = time.perf_counter()
+            blend = Scorer(kind, c_blend).fit(train[features], train[f'hit{args.label}'], train['pair'])
+            fit_blend = time.perf_counter() - start
+        start = time.perf_counter()   # picking for the report half: score all candidates, keep the top 6 of each pair
+        m = blend.margin(report[features])
+        top6_index(report, rule_report + beta * m)
+        timings[f'{kind} fit+pick'] = (fit_blend, time.perf_counter() - start)
         path = os.path.join(args.out_folder, f'picks_{kind}+rule_{tag}.csv')
         picked[f'{kind}+rule'] = write_picks(report, rule_report + beta * m, path)
         say(f'  wrote {path}')
+        # training error: the final picker scored on the tune half it was trained on
+        tune_score = rule_score(tune) + beta * blend.margin(tune[features])
+        train_err[kind] = miss_rate(tune, top6_index(tune, tune_score), args.label)
+        cv_err[kind], cv_rule[kind] = cv[i_blend][2][beta], cv[i_blend][1]
+        say(f'  training {args.label} s miss rate of the chosen {kind}+rule (tune half, the pairs it was trained on): '
+            f'{train_err[kind]:.4f}')
         learned += [kind, f'{kind}+rule']
 
     # ---- quick check on the report half, straight from the labels ----
@@ -358,6 +402,29 @@ def main():
             continue
         cells = ''.join(f'{miss_rate(part, picked[name].intersection(part.index), t):>15.3f}' for name in picked)
         say(f'{ptype:<20}{n:>7}{cells}{oracle_miss(part, t):>12.3f}')
+
+    if train_err:
+        rule_tune = miss_rate(tune, top6_index(tune, tune['product'].to_numpy()), t)
+        say(f'\nTraining vs. validation vs. test error ({t} s miss rate, lower is better):')
+        say('  training = tune half, scored by the final picker that was trained on all of it')
+        say('  cross-val = 5-fold cross-validation on the tune half (each fold scored by a picker that never saw it)')
+        say('  report = the held-out report half')
+        say(f'{"picker":<16}{"training":>10}{"cross-val":>11}{"report":>9}')
+        say(f'{"standard rule":<16}{rule_tune:>10.4f}{next(iter(cv_rule.values())):>11.4f}'
+            f'{rates["standard rule"][t]:>9.4f}   (no training: the same rule everywhere)')
+        for kind in train_err:
+            name = f'{kind}+rule'
+            say(f'{name:<16}{train_err[kind]:>10.4f}{cv_err[kind]:>11.4f}{rates[name][t]:>9.4f}')
+
+    n_report = report['pair'].nunique()
+    say(f'\nTiming (wall-clock seconds; {cpus_available()} CPUs available, no GPU; {versions()}):')
+    say(f'  loading the table and adding the within-pair features: {timings["load"]:.1f} s')
+    for kind in args.models:
+        cv_time, n_fits = timings[f'{kind} cv']
+        fit_time, pick_time = timings[f'{kind} fit+pick']
+        say(f'  {kind}: choosing settings ({n_fits} cross-validation fits): {cv_time:.1f} s; '
+            f'final training on the tune half: {fit_time:.1f} s; picking the top 6 for {n_report} report pairs: '
+            f'{pick_time:.2f} s ({1000 * pick_time / max(n_report, 1):.3f} ms per pair)')
 
     with open(os.path.join(args.out_folder, f'summary_{tag}.txt'), 'w') as f:
         f.write('\n'.join(lines) + '\n')
