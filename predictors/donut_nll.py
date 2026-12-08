@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 from copy import deepcopy
 
 import pytorch_lightning as pl
@@ -73,6 +74,10 @@ class DonutNLL(pl.LightningModule):
             Weight decay used for regularized parameters.
         decay_epochs:
             Number of epochs used by the learning-rate decay schedule.
+        lambda_smooth:
+            Nonnegative weight on squared second differences of predicted XY positions.
+        checkpoint_social:
+            Recompute social attention activations during backward to reduce GPU memory.
     """
 
     def __init__(
@@ -98,6 +103,8 @@ class DonutNLL(pl.LightningModule):
         lr,
         weight_decay,
         decay_epochs,
+        lambda_smooth=0.0,
+        checkpoint_social=False,
         **_,
     ):
         super().__init__()
@@ -105,6 +112,9 @@ class DonutNLL(pl.LightningModule):
 
         if loss_type not in {'wta', 'traj_nll', 'step_nll'}:
             raise ValueError(f'loss_type {loss_type} not supported.')
+        self.lambda_smooth = float(lambda_smooth)
+        if not math.isfinite(self.lambda_smooth) or self.lambda_smooth < 0.0:
+            raise ValueError('lambda_smooth must be finite and nonnegative')
 
         level_config = {
             'order': dec_attn_order,
@@ -112,6 +122,7 @@ class DonutNLL(pl.LightningModule):
             'radius_r': dec_radius_r,
             'radius_s': dec_radius_s,
             'edge_limit': edge_limit,
+            'checkpoint_social': checkpoint_social,
         }
 
         mode_config = {
@@ -185,6 +196,10 @@ class DonutNLL(pl.LightningModule):
         self.lr = lr
         self.weight_decay = weight_decay
         self.decay_epochs = decay_epochs
+
+    def on_load_checkpoint(self, checkpoint):
+        super().on_load_checkpoint(checkpoint)
+        self.loaded_checkpoint_step = checkpoint.get('global_step')
 
     def forward(self, inp):
         """Run a forward pass and return trajectory distributions.
@@ -415,6 +430,18 @@ class DonutNLL(pl.LightningModule):
 
         return traj_distrs
 
+    @staticmethod
+    def _smooth_loss(
+        pos: torch.Tensor,
+        mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Average squared XY second difference over valid windows and all modes."""
+        valid = mask[:, :-2] & mask[:, 1:-1] & mask[:, 2:]
+        second_diff = pos.diff(n=2, dim=2)
+        second_diff = second_diff.masked_fill(~valid[:, None, :, None], 0.0)
+        count = valid.sum() * pos.shape[1]
+        return second_diff.square().sum() / count.clamp_min(1)
+
     def compute_loss(self, data, traj_distrs):
 
         gt_pos = data['agent']['position'][:, -self.t_pred :, :2]
@@ -425,6 +452,7 @@ class DonutNLL(pl.LightningModule):
             pred_mask = pred_mask & (data['agent']['category'][:, None] > 0)
 
         total_loss = 0
+        smooth_total = 0
         if self.loss_type == 'wta':
             best_mode = None
             for traj_distrs_net in traj_distrs:
@@ -438,6 +466,11 @@ class DonutNLL(pl.LightningModule):
                         return_best_mode=True,
                     )
                     total_loss += loss
+                    if self.lambda_smooth > 0.0:
+                        smooth_total += self._smooth_loss(
+                            traj_distr.position_mean,
+                            pred_mask[:, s:],
+                        )
         elif self.loss_type in {'traj_nll', 'step_nll'}:
             for traj_distrs_net in traj_distrs:
                 for overp_i, traj_distr in enumerate(traj_distrs_net):
@@ -446,14 +479,24 @@ class DonutNLL(pl.LightningModule):
                         gt_pos[:, s:], gt_head[:, s:], pred_mask[:, s:]
                     )
                     total_loss += loss
+                    if self.lambda_smooth > 0.0:
+                        smooth_total += self._smooth_loss(
+                            traj_distr.position_mean,
+                            pred_mask[:, s:],
+                        )
         else:
             raise ValueError(f'Unknown loss_type {self.loss_type}.')
 
         total_loss = total_loss.mean()
+        if self.lambda_smooth > 0.0:
+            total_loss = total_loss + self.lambda_smooth * smooth_total
         if total_loss.isnan():
             raise RuntimeError('loss is nan')
 
-        return {'loss': total_loss}
+        losses = {'loss': total_loss}
+        if self.lambda_smooth > 0.0:
+            losses['smooth'] = smooth_total.detach()
+        return losses
 
     def training_step(self, batch, batch_idx):
         batch = deepcopy(batch)
@@ -576,6 +619,7 @@ class DonutNLL(pl.LightningModule):
         parser.add_argument('--dec_attn_repetitions', type=int, default=2)
         parser.add_argument('--dec_radius_r', type=float, default=50)
         parser.add_argument('--dec_radius_s', type=float, default=50)
+        parser.add_argument('--checkpoint_social', action='store_true')
         parser.add_argument(
             '--position_distribution', type=str, default='generalized_gaussian'
         )
@@ -585,4 +629,5 @@ class DonutNLL(pl.LightningModule):
         parser.add_argument('--acc_batch_size', type=int, default=64)
         parser.add_argument('--weight_decay', type=float, default=1e-4)
         parser.add_argument('--decay_epochs', type=int, default=32)
+        parser.add_argument('--lambda_smooth', type=float, default=0.0)
         return parent_parser

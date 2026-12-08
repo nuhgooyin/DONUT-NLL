@@ -1,0 +1,58 @@
+{
+  "status": "measured_native_validation",
+  "metrics_source": "validation/comparison.csv from Killarney",
+  "training_job_id": "8522948",
+  "baseline_retry_job_id": "8524746",
+  "smoothness_retry_job_id": "8524878",
+  "original_validation_job_id": "8522949",
+  "validation_job_id": "8526880",
+  "validation_elapsed": {"baseline": "00:09:34", "smoothness": "00:09:48"},
+  "comparison_files": ["validation/comparison.json", "validation/comparison.csv"],
+  "run_directory": "~/scratch/DONUT-NLL-smoothness-v2-results/smoothness-pair-v2-20261204-202408-AcjlUf",
+  "training": {"optimizer_steps_per_arm": 500, "effective_batch_size": 64, "seed": 0},
+  "evaluation": {
+    "dataset": "waymo",
+    "split": "val",
+    "scenes": 1000,
+    "target_agents": 4358,
+    "native_mixture_modes": 6,
+    "dt_seconds": 0.1
+  },
+  "waymo_style_scoring_status": "pending",
+  "models": [
+    {
+      "model": "baseline",
+      "lambda_smooth": 0.0,
+      "training_steps": 500,
+      "metrics": {
+        "native_min_ade_m": 22.99136686433122,
+        "native_min_fde_m": 46.800573018930436,
+        "mean_acceleration_m_s2": 15.647270269505757,
+        "mean_jerk_m_s3": 275.2041033114824
+      }
+    },
+    {
+      "model": "smoothness",
+      "lambda_smooth": 0.05,
+      "training_steps": 500,
+      "metrics": {
+        "native_min_ade_m": 22.523220529413077,
+        "native_min_fde_m": 45.86076926054735,
+        "mean_acceleration_m_s2": 10.488012369279183,
+        "mean_jerk_m_s3": 183.22216412855627
+      }
+    }
+  ],
+  "smoothness_minus_baseline": {
+    "native_min_ade_m": -0.46814633491814206,
+    "native_min_fde_m": -0.9398037583830856,
+    "mean_acceleration_m_s2": -5.159257900226574,
+    "mean_jerk_m_s3": -91.98193918292614
+  },
+  "relative_change_percent_vs_baseline": {
+    "native_min_ade_m": -2.0361831363946603,
+    "native_min_fde_m": -2.008103101649937,
+    "mean_acceleration_m_s2": -32.97225529670318,
+    "mean_jerk_m_s3": -33.42317141209877
+  }
+}
