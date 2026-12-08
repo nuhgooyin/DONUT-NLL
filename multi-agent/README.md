@@ -64,7 +64,8 @@ No Waymo data is in this repo, in line with Waymo's licence: no scenes, predicti
   Use `--ranking rank` for `ranksum`, whose CSV `score` column is product
   confidence rather than the picker's rank score. Rank-based mAP uses six
   ordinal confidence levels, so it is not directly calibrated against
-  confidence-scored mAP.
+  confidence-scored mAP. The standard rule's 8 s miss rate over all pairs
+  matches `interaction_tests.py` (0.395), which checks the grader.
 - `oracle_picker.py` uses the answer key to rank a correct combination first
   whenever one exists. It is the ceiling ("best of 36") that the other pickers
   are compared against.
@@ -95,7 +96,9 @@ No Waymo data is in this repo, in line with Waymo's licence: no scenes, predicti
 ## Final results: learned pair picker (Dec 2026)
 
 All numbers are on the report half (7,259 pairs), which was never used for
-training or for choosing settings. The learned picker is one model per time,
+training or for choosing settings. The two halves follow the group's split from
+`EXPERIMENTS.md`: an even MD5 hash of the scenario ID means tune, odd means
+report. The learned picker is one model per time,
 each scored at its own time. Miss rate: lower is better; Soft mAP: higher is
 better.
 
@@ -172,7 +175,7 @@ for all three).
   rule (tune-half miss rate 0.373 / 0.548 / 0.736 vs. 0.197 / 0.290 / 0.390). So
   the raw scores were kept, and the report half was not used for this.
 
-## Results so far (as of Oct 20, 2026)
+## Early analysis (as of Oct 20, 2026)
 
 All results use the released DONUT-NLL checkpoint with the default window
 policy (`samples/tune/full_default/merged/mAP_rectangles.pkl`) and the answer
@@ -210,7 +213,9 @@ another. Building pair predictions directly from samples isn't possible with
 the current sampling. The model's 6 modes are different: during prediction,
 mode k of each agent only attends to mode k of the other agents, so same-mode
 pairs might be consistent with each other. Training scores each agent on its
-own, though, so this needs testing.
+own, though, so this needs testing. (We tested this in v6: same-mode
+combinations were barely more often correct, 7.1% vs. 6.9%; see the experiment
+history.)
 
 We also reran the joint test with `pi=mean` confidences (Experiment 0004's predictions). The results were very close to the default confidences' 60.5% kept vs. 81.0% among all 36 at 8 s, so this confidence setting does not affect the gap very much.
 
@@ -239,19 +244,8 @@ above.
   represented object types and trajectory-shape buckets. It estimates current
   heading for the miss-box check because the stored answer key does not contain it. Treat these as
   internally comparable picker scores, not official Waymo challenge results.
-
-## Task List
-
-Note: Tasks 1 and 2 are being worked on concurrently.
-
-1. Grader **(implemented; product baseline cluster-validated)**: `joint_grader.py` scores any CSV of six pair predictions with joint miss rate, hard mAP, and Soft mAP. The product baseline's 8 s all-pairs miss rate matches `interaction_tests.py` at 0.395. Scenes are split into a tune half and a report half using the group's existing split from EXPERIMENTS.md (even MD5 hash of the scenario ID = tune, odd = report). Develop on the tune half and report only the report-half results. Next, compare the product mAP with an answer-key oracle picker that ranks a correct pair first whenever one exists.
-2. Hand-made picker **(done)**: score the 36 combinations with rules we write ourselves. A first version is in `initial_pickers.py`, with three rules that only use confidences (product baseline, diverse, ranksum). Planned next are rules that use the predicted paths, for example favouring pairs where one agent clearly reaches a crossing point before the other. Another idea to test could be to pair the same mode for both agents (mode 1 with mode 1, and so on), since DONUT-NLL predicts each mode for all agents together.
-3. Learned picker **(done: `train_picker.py`, v5)**: a small model that predicts which combinations are correct from features such as both confidences, the distance between the two paths, whether they cross, and whether they come from the same mode. Trained on the tune half and reported on the report half.
-4. Improvements **(done: ablation with `--drop`)**: remove features one at a time to see which ones matter.
-5. Final write-up: Report findings. **(in the final report)**
-
-If possible, we should also run on Waymo's official
-interactive validation set for a direct comparison with MTR/MTR++.
+- Future work: run on Waymo's official interactive validation set for a direct
+  comparison with MTR/MTR++.
 
 ## Reproducing Main Tests
 
