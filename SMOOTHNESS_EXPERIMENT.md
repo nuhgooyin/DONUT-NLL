@@ -2,9 +2,9 @@
 
 ## Objective and status
 
-Does a smoothness penalty reduce acceleration and jerk in predicted trajectories while preserving forecasting accuracy? We compare the original DONUT-NLL loss with the same architecture and a smoothness weight of 0.05. Both arms use the same training provenance and validation scenes.
+Does a smoothness penalty reduce acceleration and jerk in predicted trajectories while preserving forecasting accuracy? We evaluate the original DONUT-NLL loss and three regularization weights, `0.01`, `0.05`, and `0.10`, using a common architecture and the same validation scenes.
 
-**Matched native Waymo validation completed on Killarney.** Both arms finished at 500 optimizer steps and predicted the same 4,358 targets in 1,000 validation scenes. The run was interrupted by GPU memory exhaustion and both arms resumed from periodic checkpoints with social attention activation checkpointing. See [the progress log](SMOOTHNESS_PROGRESS.md) and [machine-readable results](SMOOTHNESS_RESULTS.json).
+**Four-weight native Waymo validation completed on Killarney.** All four models finished at 500 optimizer steps and predicted the same 4,358 targets in 1,000 validation scenes. The baseline and `0.05` arm resumed from periodic checkpoints after GPU memory exhaustion. The `0.01` and `0.10` arms used social attention activation checkpointing from the start. See [the progress log](SMOOTHNESS_PROGRESS.md) and [machine-readable results](SMOOTHNESS_RESULTS.json).
 
 ## Method
 
@@ -171,15 +171,18 @@ python "$TRADIE_DIR/prepare_waymo_gt.py" \
 
 ## Results and interpretation
 
-Both models used seed 0, an effective batch size of 64, and 500 optimizer steps. Native 10 Hz validation used the same 1,000 scenes and 4,358 target agents. Relative changes compare smoothness with the baseline.
+All four models used seed 0, an effective batch size of 64, and 500 optimizer steps. Native 10 Hz validation used the same 1,000 scenes and 4,358 target agents. Lower values are preferable for all four reported metrics.
 
 | Model | λ | Steps | Native minADE (m) | Native minFDE (m) | Mean acceleration (m/s²) | Mean jerk (m/s³) |
 |---|---:|---:|---:|---:|---:|---:|
 | Baseline | 0 | 500 | 22.99 | 46.80 | 15.65 | 275.20 |
+| Smoothness | 0.01 | 500 | 23.23 | 47.17 | 10.73 | 191.73 |
 | Smoothness | 0.05 | 500 | 22.52 | 45.86 | 10.49 | 183.22 |
-| Relative change | | | −2.04% | −2.01% | −32.97% | −33.42% |
+| Smoothness | 0.10 | 500 | 23.23 | 47.74 | 20.70 | 381.68 |
 
-The regularized model produced lower acceleration and jerk magnitudes, with small reductions in both displacement errors. This suggests that the smoother forecasts preserved accuracy in this pair. Absolute displacement errors remained high at 500 steps. One seed, a short training budget, and a capped validation set limit the result to a preliminary comparison. Both arms resumed mid-epoch, which can alter batch order on resumption. Lower acceleration and jerk can also reflect suppression of legitimate braking or turning. Longer training and repeated seeds would help establish whether the result generalizes. Waymo-style soft mAP, mAP, miss rate and overlap rate await scoring. Generalization to the official Waymo test set remains unmeasured. [LaTeX draft for Prism](SMOOTHNESS_REPORT.tex)
+The `0.05` arm had the lowest value on every metric. Relative to baseline, it reduced mean acceleration by 32.97% and jerk by 33.42%, while native minADE and minFDE decreased by 2.04% and 2.01%. The `0.01` arm reduced jerk by 30.33% with small increases in both displacement errors. The `0.10` arm increased all four metrics, including jerk by 38.69%. The observed relationship between regularization weight and forecast smoothness is nonmonotonic in this sweep. The `0.05` setting is the strongest candidate for a longer run.
+
+Absolute displacement errors remained high at 500 steps. One seed and a capped validation set limit the strength of the result. The baseline and `0.05` resumed mid-epoch, which can change the sequence of training batches relative to the two uninterrupted arms. Lower acceleration and jerk can also reflect suppression of legitimate braking or turning. Longer training and repeated seeds would help establish whether the ranking generalizes. Waymo-style soft mAP, mAP, miss rate and overlap rate await scoring. Generalization to the official Waymo test set remains unmeasured. [LaTeX draft for Prism](SMOOTHNESS_REPORT.tex)
 
 ## Run the 0.01 and 0.10 sweep on Killarney
 
@@ -267,4 +270,4 @@ If task `2` or `3` times out and has a nonempty `last.ckpt`, resubmit that task 
 
 ## AI usage disclosure
 
-I used OpenAI Codex to audit training, evaluation and Git history, identify loss masking and auxiliary horizon bugs, diagnose a CUDA out-of-memory failure, add social attention activation checkpointing, revise checkpoint and Waymo transform code, implement validation metrics and paired scoring, draft the SLURM scripts, run local verification, and summarize the validation results from my Killarney runs. Codex also helped draft reproduction and report material. This disclosure covers the December 4, 2026 assistance.
+I used OpenAI Codex to audit training, evaluation and Git history, identify loss masking and auxiliary horizon bugs, diagnose a CUDA out-of-memory failure, add social attention activation checkpointing, revise checkpoint and Waymo transform code, implement validation metrics and paired scoring, draft the SLURM scripts, and verify the code locally. Codex also helped design the weight sweep, summarize the validation results from my Killarney runs, and draft reproduction and report material. This disclosure covers the December 4–5, 2026 assistance.

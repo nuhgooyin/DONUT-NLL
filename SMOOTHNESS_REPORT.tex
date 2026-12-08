@@ -20,9 +20,9 @@ metres and uses the native 10 Hz trajectory grid. In distributed training,
 each rank normalizes its microbatch before gradient averaging.
 
 \paragraph{Experimental protocol.}
-The matched comparison varies $\lambda_{\mathrm{smooth}}$ between 0 and 0.05
-and shares data, model settings, seed, optimizer-step budget and effective
-batch size. Both arms train for 500 optimizer steps with seed 0 and an effective
+The comparison evaluates $\lambda_{\mathrm{smooth}}\in\{0,0.01,0.05,0.10\}$
+with shared data, model settings, seed, optimizer-step budget and effective
+batch size. Each arm trains for 500 optimizer steps with seed 0 and an effective
 batch size of 64. The evaluation uses six native mixture mean trajectories for
 each of 4,358 Waymo targets in the same 1,000 validation scenes. Native minADE
 and minFDE use the 10 Hz grid, selecting the best mode by mean error across
@@ -36,8 +36,7 @@ probabilities and average over valid agent-time windows.
 \centering
 \caption{Matched Waymo validation results for native mixture mean trajectories.
 Displacement errors are in metres. Acceleration is in $\mathrm{m/s^2}$ and
-jerk is in $\mathrm{m/s^3}$. Relative changes compare the regularized model
-with the baseline.}
+jerk is in $\mathrm{m/s^3}$. Lower values are preferable for every metric.}
 \label{tab:donut-smoothness}
 \small
 \begin{tabular}{lrrrrrr}
@@ -45,24 +44,29 @@ with the baseline.}
 Model & $\lambda$ & Steps & minADE & minFDE & Acceleration & Jerk \\
 \midrule
 Baseline & 0 & 500 & 22.99 & 46.80 & 15.65 & 275.20 \\
-Smoothness & 0.05 & 500 & 22.52 & 45.86 & 10.49 & 183.22 \\
-Relative change & & & $-2.04\%$ & $-2.01\%$ & $-32.97\%$ & $-33.42\%$ \\
+Smoothness & 0.01 & 500 & 23.23 & 47.17 & 10.73 & 191.73 \\
+Smoothness & 0.05 & 500 & \textbf{22.52} & \textbf{45.86} & \textbf{10.49} & \textbf{183.22} \\
+Smoothness & 0.10 & 500 & 23.23 & 47.74 & 20.70 & 381.68 \\
 \bottomrule
 \end{tabular}
 \end{table*}
 
 \paragraph{Results.}
-Regularization reduced mean acceleration magnitude by 32.97\% and mean jerk
-magnitude by 33.42\%. Native minADE and minFDE decreased by 0.47~m and 0.94~m,
-respectively. Smoother forecasts retained accuracy in this paired run, with
-small reductions in both displacement errors.
+The $\lambda_{\mathrm{smooth}}=0.05$ model had the lowest value on all four
+metrics. Compared with baseline, mean acceleration and jerk magnitudes fell
+by 32.97\% and 33.42\%, while native minADE and minFDE fell by 0.47~m and
+0.94~m. The 0.01 setting reduced mean jerk by 30.33\% with small increases in
+both displacement errors. The 0.10 setting increased all four metrics, with
+mean jerk 38.69\% above baseline. The observed smoothness response was
+nonmonotonic across the tested weights.
 
 \paragraph{Limitations and future work.}
 A single short run per setting limits conclusions about convergence and
 training-seed variability. Absolute displacement errors remained high at
-500 steps, and the capped validation set limits precision. Both arms resumed
-mid-epoch after GPU memory exhaustion using social attention activation
-checkpointing. Resumption can alter the sequence of training batches.
+500 steps, and the capped validation set limits precision. The baseline and
+0.05 arms resumed mid-epoch after GPU memory exhaustion. The 0.01 and 0.10
+arms used social attention activation checkpointing from the start. Resumption
+can alter the sequence of training batches relative to the uninterrupted runs.
 Acceleration and jerk metrics reflect both forecast jitter and genuine changes
 in motion such as braking or turning, so they are interpreted alongside
 forecasting accuracy. Future evaluation can extend the training budget, repeat
