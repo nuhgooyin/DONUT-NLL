@@ -303,3 +303,10 @@ python joint_grader.py product_picks.csv /scratch/nuhgoyin/DONUT-NLL/samples/tun
 ```
 
 Run the grader's unit tests with `python -m unittest test_joint_grader.py`.
+
+## AI Usage Disclosure
+
+Arjun Jayakrishna: I used Claude (Anthropic) to explain the concepts behind this task (e.g., data splits, Waymo's own evaluation metrics, etc.), debug and test my portion of the learned pair picker pipeline (feature building, the LightGBM ranker and its cross validation, the calibration experiment and the grading wrapper), and check facts against Waymo's documentation. Claude
+also helped me draft this README file.
+
+Prem Patel: 
