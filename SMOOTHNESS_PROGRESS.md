@@ -25,9 +25,10 @@ Updated 2026-12-04. Branch `Andrew_Smoothness`, starting at `f5281a2` with a cle
 - [x] Verify both arms saved at step 500 and both native validation tasks completed. Generate paired comparison CSV and JSON on Killarney.
 - [x] Record measured native validation results in the experiment summary, results JSON and Prism draft.
 - [x] Prepare a `0.01` and `0.10` strength sweep and a four-weight comparison that reuses the existing exports.
-- [ ] Submit the two new sweep arms and their validation array on Killarney. Record job IDs and results.
+- [x] Submit both sweep arms and finish native validation on Killarney. Job IDs and runtimes are recorded below.
+- [x] Generate the four-weight comparison and record the measured `0.01` and `0.10` rows.
 - [ ] Run TraDiE scoring for Waymo-style metrics if the validation ground truth is available.
-- [ ] Push the measured results and report updates to `Andrew_Smoothness`.
+- [ ] Push the four-weight results and report updates to `Andrew_Smoothness`.
 
 ## Experiment status
 
@@ -55,7 +56,9 @@ Both Slurm scripts request three hours of runtime per array task. The training s
 
 ### Strength sweep status
 
-Prepared December 5, 2026. New array tasks `2` (`0.01`) and `3` (`0.10`) train from scratch to 500 optimizer steps at seed 0 and effective batch size 64, using four H100s per arm and social attention activation checkpointing. Validation uses the original 1,000-scene subset. The sweep writes to a fresh `~/scratch/DONUT-NLL-smoothness-sweep-results/smoothness-sweep-v3-*` directory. Compare with `compare_smoothness.py SWEEP_VALIDATION_DIR --reference_dir ORIGINAL_VALIDATION_DIR --expected_steps 500`, which retains the original exports. Local Bash and Python checks passed, including all four mocked Slurm tasks, both comparison modes, scorer paths and rejection of mismatched validation coverage. The `0` and `0.05` arms resumed mid-epoch. Treat the comparison as exploratory because the sequence of batch exposures may differ. The sweep is pending submission, so there are no job IDs or measurements yet. [Submission and comparison commands](SMOOTHNESS_EXPERIMENT.md#run-the-001-and-010-sweep-on-killarney)
+The sweep code is on `Andrew_Smoothness` at `9767bc6`. On December 5, 2026, training tasks `8527324_2` (`0.01`) and `8527324_3` (`0.10`) completed with `0:0` in 1:08:39 and 1:19:33 respectively. Corresponding validation tasks `8527325_2` and `8527325_3` completed with `0:0` in 3:00 and 3:18. The comparison accepted actual step 500, seed 0, effective batch size 64 and the original 1,000-scene, 4,358-target validation coverage for all four arms. The original `0` and `0.05` arms resumed mid-epoch, which can affect batch exposure order.
+
+The user supplied the four-row CSV from `~/scratch/DONUT-NLL-smoothness-sweep-results/smoothness-sweep-v3-20261205-000658-MRlLbR/validation/comparison.csv`. The `0.05` arm led all four metrics. The `0.01` arm reduced jerk by 30.33% with slightly higher displacement errors. The `0.10` arm increased jerk by 38.69% and worsened all four metrics relative to baseline. Exact values, deltas and job provenance are in [SMOOTHNESS_RESULTS.json](SMOOTHNESS_RESULTS.json). [Comparison commands](SMOOTHNESS_EXPERIMENT.md#3-check-completion-and-compare-all-four-weights)
 
 ### Monitor the submitted run
 
@@ -102,6 +105,6 @@ The code and recovery changes are already on `Andrew_Smoothness`. To push the me
 ```text
 git add -- SMOOTHNESS_EXPERIMENT.md SMOOTHNESS_PROGRESS.md SMOOTHNESS_REPORT.tex SMOOTHNESS_RESULTS.json
 git diff --cached --check
-git commit -m "Record paired Waymo smoothness validation results"
+git commit -m "Record four-weight Waymo smoothness validation results"
 git push origin Andrew_Smoothness
 ```

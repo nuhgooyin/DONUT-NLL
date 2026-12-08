@@ -1,6 +1,6 @@
 {
   "status": "measured_native_validation",
-  "metrics_source": "validation/comparison.csv from Killarney",
+  "metrics_source": "validation/comparison.csv in the Killarney sweep directory",
   "training_job_id": "8522948",
   "baseline_retry_job_id": "8524746",
   "smoothness_retry_job_id": "8524878",
@@ -9,6 +9,13 @@
   "validation_elapsed": {"baseline": "00:09:34", "smoothness": "00:09:48"},
   "comparison_files": ["validation/comparison.json", "validation/comparison.csv"],
   "run_directory": "~/scratch/DONUT-NLL-smoothness-v2-results/smoothness-pair-v2-20261204-202408-AcjlUf",
+  "sweep": {
+    "run_directory": "~/scratch/DONUT-NLL-smoothness-sweep-results/smoothness-sweep-v3-20261205-000658-MRlLbR",
+    "training_job_id": "8527324",
+    "validation_job_id": "8527325",
+    "training_elapsed": {"smoothness-0.01": "01:08:39", "smoothness-0.10": "01:19:33"},
+    "validation_elapsed": {"smoothness-0.01": "00:03:00", "smoothness-0.10": "00:03:18"}
+  },
   "training": {"optimizer_steps_per_arm": 500, "effective_batch_size": 64, "seed": 0},
   "evaluation": {
     "dataset": "waymo",
@@ -22,13 +29,24 @@
   "models": [
     {
       "model": "baseline",
-      "lambda_smooth": 0.0,
+      "lambda_smooth": 0,
       "training_steps": 500,
       "metrics": {
         "native_min_ade_m": 22.99136686433122,
         "native_min_fde_m": 46.800573018930436,
         "mean_acceleration_m_s2": 15.647270269505757,
         "mean_jerk_m_s3": 275.2041033114824
+      }
+    },
+    {
+      "model": "smoothness-0.01",
+      "lambda_smooth": 0.01,
+      "training_steps": 500,
+      "metrics": {
+        "native_min_ade_m": 23.22906184984613,
+        "native_min_fde_m": 47.1687336934861,
+        "mean_acceleration_m_s2": 10.72805787003009,
+        "mean_jerk_m_s3": 191.72825574279665
       }
     },
     {
@@ -41,18 +59,57 @@
         "mean_acceleration_m_s2": 10.488012369279183,
         "mean_jerk_m_s3": 183.22216412855627
       }
+    },
+    {
+      "model": "smoothness-0.10",
+      "lambda_smooth": 0.1,
+      "training_steps": 500,
+      "metrics": {
+        "native_min_ade_m": 23.226655551986774,
+        "native_min_fde_m": 47.73513554912633,
+        "mean_acceleration_m_s2": 20.703879666143138,
+        "mean_jerk_m_s3": 381.67538247920214
+      }
     }
   ],
-  "smoothness_minus_baseline": {
-    "native_min_ade_m": -0.46814633491814206,
-    "native_min_fde_m": -0.9398037583830856,
-    "mean_acceleration_m_s2": -5.159257900226574,
-    "mean_jerk_m_s3": -91.98193918292614
+  "delta_vs_baseline": {
+    "smoothness-0.01": {
+      "native_min_ade_m": 0.23769498551490997,
+      "native_min_fde_m": 0.3681606745556607,
+      "mean_acceleration_m_s2": -4.919212399475667,
+      "mean_jerk_m_s3": -83.47584756868577
+    },
+    "smoothness": {
+      "native_min_ade_m": -0.46814633491814206,
+      "native_min_fde_m": -0.9398037583830856,
+      "mean_acceleration_m_s2": -5.159257900226574,
+      "mean_jerk_m_s3": -91.98193918292614
+    },
+    "smoothness-0.10": {
+      "native_min_ade_m": 0.23528868765555444,
+      "native_min_fde_m": 0.9345625301958975,
+      "mean_acceleration_m_s2": 5.056609396637381,
+      "mean_jerk_m_s3": 106.47127916771973
+    }
   },
   "relative_change_percent_vs_baseline": {
-    "native_min_ade_m": -2.0361831363946603,
-    "native_min_fde_m": -2.008103101649937,
-    "mean_acceleration_m_s2": -32.97225529670318,
-    "mean_jerk_m_s3": -33.42317141209877
+    "smoothness-0.01": {
+      "native_min_ade_m": 1.0338445161504064,
+      "native_min_fde_m": 0.7866584761830647,
+      "mean_acceleration_m_s2": -31.438150647033257,
+      "mean_jerk_m_s3": -30.33234118395606
+    },
+    "smoothness": {
+      "native_min_ade_m": -2.0361831363946603,
+      "native_min_fde_m": -2.008103101649937,
+      "mean_acceleration_m_s2": -32.97225529670318,
+      "mean_jerk_m_s3": -33.42317141209877
+    },
+    "smoothness-0.10": {
+      "native_min_ade_m": 1.0233784230574872,
+      "native_min_fde_m": 1.9969040332430863,
+      "mean_acceleration_m_s2": 32.31623989068543,
+      "mean_jerk_m_s3": 38.68811470707363
+    }
   }
 }
