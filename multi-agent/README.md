@@ -309,4 +309,4 @@ Run the grader's unit tests with `python -m unittest test_joint_grader.py`.
 Arjun Jayakrishna: I used Claude (Anthropic) to explain the concepts behind this task (e.g., data splits, Waymo's own evaluation metrics, etc.), debug and test my portion of the learned pair picker pipeline (feature building, the LightGBM ranker and its cross validation, the calibration experiment and the grading wrapper), and check facts against Waymo's documentation. Claude
 also helped me draft this README file.
 
-Prem Patel: 
+Prem Patel: I used generative AI tools (GitHub Copilot and Claude Sonnet 5.5) as coding assistance during development of the joint grader. They helped me with implementation and refinement of trajectory-type grouping, unit tests, and documentation. I reviewed and adapted the suggestions, ran the unit tests, and validated the grader against the project’s interaction-test baseline and report-split results.
