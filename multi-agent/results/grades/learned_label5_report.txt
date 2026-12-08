@@ -1,0 +1,11 @@
+Picker: learned_label5
+CSV: /scratch/nuhgoyin/multiagent-runs/results_v5/picks_lgbm+rule_label5_tuned.csv
+Split: report (odd MD5 hash of scenario ID)
+Reported horizon: 5s
+
+Scored pairs: 7259
+Miss rate counts any of the six selected pairs as a hit.
+mAP uses global confidence ranking and stored trajectory-shape buckets.
+Soft mAP ignores duplicate correct picks; hard mAP counts them as false positives.
+horizon      pairs used    mAP pairs    joint miss    vehicle mAP    pedestrian mAP    cyclist mAP   type macro mAP  vehicle Soft mAP  pedestrian Soft mAP  cyclist Soft mAP type macro Soft mAP
+5s                 7221         7221         0.289          0.393             0.245          0.177            0.272             0.396                0.248             0.178               0.274

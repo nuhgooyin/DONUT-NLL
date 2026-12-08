@@ -1,0 +1,49 @@
+Features used: 52 (v5 used 52)   tune half: 7314 pairs   report half: 7259 pairs
+
+1. Out-of-fold scores (check: the mean over the folds should match v5 cross-validation)
+  3 s picker (leaves=31, trees=300, lr=0.05, min_child=50, beta = 1): mean 3 s miss rate over the 5 folds = 0.1907   (v5: 0.1907)
+  5 s picker (leaves=63, trees=300, lr=0.05, min_child=50, beta = 1): mean 5 s miss rate over the 5 folds = 0.2800   (v5: 0.2800)
+  8 s picker (leaves=15, trees=300, lr=0.05, min_child=50, beta = 3): mean 8 s miss rate over the 5 folds = 0.3634   (v5: 0.3634)
+
+2. Calibration on the tune half (cross-fitted; lower is better)
+time  calibrator    log loss    Brier  score weight
+3 s   (constant)      0.3939   0.1160
+      platt           0.3909   0.1153        -0.210
+      context         0.3718   0.1108         0.096
+5 s   (constant)      0.3317   0.0924
+      platt           0.3188   0.0895        -0.450
+      context         0.2950   0.0840        -0.041
+8 s   (constant)      0.2529   0.0648
+      platt           0.2379   0.0624        -0.557
+      context         0.2162   0.0573        -0.086
+  Note: the context calibrator at 5 s gave the score a negative weight, so it would reorder candidates inside a pair. Its picks files are skipped.
+  Note: the context calibrator at 8 s gave the score a negative weight, so it would reorder candidates inside a pair. Its picks files are skipped.
+
+Reliability on the tune half: the picked top 6 of each picker (cross-fitted), in 5 equal-size groups
+by predicted probability: mean predicted probability -> actual hit rate (number of picks)
+  3 s platt    0.120 -> 0.304 (8759)   0.120 -> 0.272 (8759)   0.121 -> 0.260 (8758)   0.123 -> 0.286 (8759)   0.126 -> 0.242 (8759)
+  3 s context  0.051 -> 0.124 (8759)   0.086 -> 0.199 (8759)   0.120 -> 0.265 (8758)   0.169 -> 0.328 (8759)   0.277 -> 0.448 (8759)
+  5 s platt    0.078 -> 0.271 (8731)   0.078 -> 0.181 (8731)   0.078 -> 0.172 (8731)   0.079 -> 0.192 (8731)   0.086 -> 0.201 (8732)
+  5 s context  0.024 -> 0.081 (8731)   0.049 -> 0.131 (8731)   0.074 -> 0.163 (8732)   0.111 -> 0.222 (8730)   0.243 -> 0.421 (8732)
+  8 s platt    0.046 -> 0.280 (8380)   0.046 -> 0.108 (8379)   0.047 -> 0.105 (8380)   0.047 -> 0.122 (8379)   0.053 -> 0.147 (8380)
+  8 s context  0.013 -> 0.059 (8380)   0.026 -> 0.092 (8379)   0.041 -> 0.117 (8380)   0.065 -> 0.153 (8379)   0.181 -> 0.339 (8380)
+
+3. Tune-half joint miss rate (out-of-fold; lower is better). Each single-time picker is scored at all
+three times here; in the main results each one is only used at its own time.
+picker                    3 s      5 s      8 s
+standard rule          0.1967   0.2896   0.3901
+lgbm 3 s               0.1907   0.2934   0.3977
+lgbm 5 s               0.1996   0.2800   0.3920
+lgbm 8 s               0.2141   0.3017   0.3635
+combined platt         0.7449   0.8360   0.9348
+combined context       0.3728   0.5480   0.7361
+best of 36             0.0762   0.1332   0.1885
+
+Wrote the picks files to /scratch/nuhgoyin/multiagent-runs/calibration/tune and /scratch/nuhgoyin/multiagent-runs/calibration/report
+
+Timing (wall-clock seconds; 8 CPUs available, no GPU; scikit-learn 1.8.0, LightGBM 4.5.0):
+  loading the table: 4.1 s
+  three pickers, 5 out-of-fold fits + 1 final fit each: 50.0 s
+  calibration (2 calibrators x 3 times, cross-fitted + final): 6.0 s
+  combined picker, averaging and picking the top 6 for 7259 report pairs: 0.04 s (0.006 ms per pair)
+  total: 63.7 s

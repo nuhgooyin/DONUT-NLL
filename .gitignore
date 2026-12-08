@@ -218,3 +218,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Waymo-derived data: never commit (licence)
+*.pkl
+*.csv.gz
+waymo_pairs.csv
+pair_states.csv
+picks_*.csv
