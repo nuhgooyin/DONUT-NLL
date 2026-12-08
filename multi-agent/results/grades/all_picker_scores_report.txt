@@ -1,0 +1,113 @@
+Picker: product
+CSV: /scratch/nuhgoyin/multiagent-runs/product.csv
+Split: report (odd MD5 hash of scenario ID)
+Reported horizons: 3s, 5s, 8s
+
+Scored pairs: 7259
+Miss rate counts any of the six selected pairs as a hit.
+mAP uses global confidence ranking and stored trajectory-shape buckets.
+Soft mAP ignores duplicate correct picks; hard mAP counts them as false positives.
+horizon      pairs used    mAP pairs    joint miss    vehicle mAP    pedestrian mAP    cyclist mAP   type macro mAP  vehicle Soft mAP  pedestrian Soft mAP  cyclist Soft mAP type macro Soft mAP
+3s                 7244         7244         0.195          0.446             0.315          0.301            0.354             0.454                0.321             0.305               0.360
+5s                 7221         7221         0.301          0.378             0.239          0.172            0.263             0.380                0.240             0.174               0.265
+8s                 6920         6920         0.399          0.312             0.127          0.122            0.187             0.312                0.128             0.122               0.187
+
+Picker: diverse
+CSV: /scratch/nuhgoyin/multiagent-runs/diverse.csv
+Split: report (odd MD5 hash of scenario ID)
+Reported horizons: 3s, 5s, 8s
+
+Scored pairs: 7259
+Miss rate counts any of the six selected pairs as a hit.
+mAP uses global confidence ranking and stored trajectory-shape buckets.
+Soft mAP ignores duplicate correct picks; hard mAP counts them as false positives.
+horizon      pairs used    mAP pairs    joint miss    vehicle mAP    pedestrian mAP    cyclist mAP   type macro mAP  vehicle Soft mAP  pedestrian Soft mAP  cyclist Soft mAP type macro Soft mAP
+3s                 7244         7244         0.241          0.437             0.310          0.250            0.332             0.442                0.314             0.252               0.336
+5s                 7221         7221         0.358          0.370             0.233          0.164            0.256             0.371                0.234             0.165               0.257
+8s                 6920         6920         0.470          0.296             0.112          0.093            0.167             0.296                0.112             0.093               0.167
+
+Picker: ranksum
+CSV: /scratch/nuhgoyin/multiagent-runs/ranksum.csv
+Split: report (odd MD5 hash of scenario ID)
+Reported horizons: 3s, 5s, 8s
+
+Scored pairs: 7259
+Miss rate counts any of the six selected pairs as a hit.
+mAP uses global confidence ranking and stored trajectory-shape buckets.
+Soft mAP ignores duplicate correct picks; hard mAP counts them as false positives.
+horizon      pairs used    mAP pairs    joint miss    vehicle mAP    pedestrian mAP    cyclist mAP   type macro mAP  vehicle Soft mAP  pedestrian Soft mAP  cyclist Soft mAP type macro Soft mAP
+3s                 7244         7244         0.196          0.445             0.314          0.286            0.348             0.453                0.320             0.289               0.354
+5s                 7221         7221         0.306          0.378             0.235          0.172            0.262             0.380                0.237             0.173               0.263
+8s                 6920         6920         0.418          0.308             0.120          0.095            0.174             0.308                0.120             0.095               0.174
+
+Picker: oracle_3s
+CSV: /scratch/nuhgoyin/multiagent-runs/oracle_3s.csv
+Split: report (odd MD5 hash of scenario ID)
+Reported horizon: 3s
+
+Scored pairs: 7259
+Miss rate counts any of the six selected pairs as a hit.
+mAP uses global confidence ranking and stored trajectory-shape buckets.
+Soft mAP ignores duplicate correct picks; hard mAP counts them as false positives.
+horizon      pairs used    mAP pairs    joint miss    vehicle mAP    pedestrian mAP    cyclist mAP   type macro mAP  vehicle Soft mAP  pedestrian Soft mAP  cyclist Soft mAP type macro Soft mAP
+3s                 7244         7244         0.085          0.912             0.769          0.862            0.848             0.912                0.769             0.862               0.848
+
+Picker: oracle_5s
+CSV: /scratch/nuhgoyin/multiagent-runs/oracle_5s.csv
+Split: report (odd MD5 hash of scenario ID)
+Reported horizon: 5s
+
+Scored pairs: 7259
+Miss rate counts any of the six selected pairs as a hit.
+mAP uses global confidence ranking and stored trajectory-shape buckets.
+Soft mAP ignores duplicate correct picks; hard mAP counts them as false positives.
+horizon      pairs used    mAP pairs    joint miss    vehicle mAP    pedestrian mAP    cyclist mAP   type macro mAP  vehicle Soft mAP  pedestrian Soft mAP  cyclist Soft mAP type macro Soft mAP
+5s                 7221         7221         0.139          0.851             0.721          0.601            0.724             0.851                0.721             0.601               0.724
+
+Picker: oracle_8s
+CSV: /scratch/nuhgoyin/multiagent-runs/oracle_8s.csv
+Split: report (odd MD5 hash of scenario ID)
+Reported horizon: 8s
+
+Scored pairs: 7259
+Miss rate counts any of the six selected pairs as a hit.
+mAP uses global confidence ranking and stored trajectory-shape buckets.
+Soft mAP ignores duplicate correct picks; hard mAP counts them as false positives.
+horizon      pairs used    mAP pairs    joint miss    vehicle mAP    pedestrian mAP    cyclist mAP   type macro mAP  vehicle Soft mAP  pedestrian Soft mAP  cyclist Soft mAP type macro Soft mAP
+8s                 6920         6920         0.191          0.815             0.632          0.602            0.683             0.815                0.632             0.602               0.683
+
+Picker: learned_label3
+CSV: /scratch/nuhgoyin/multiagent-runs/results_v5/picks_lgbm+rule_label3_tuned.csv
+Split: report (odd MD5 hash of scenario ID)
+Reported horizon: 3s
+
+Scored pairs: 7259
+Miss rate counts any of the six selected pairs as a hit.
+mAP uses global confidence ranking and stored trajectory-shape buckets.
+Soft mAP ignores duplicate correct picks; hard mAP counts them as false positives.
+horizon      pairs used    mAP pairs    joint miss    vehicle mAP    pedestrian mAP    cyclist mAP   type macro mAP  vehicle Soft mAP  pedestrian Soft mAP  cyclist Soft mAP type macro Soft mAP
+3s                 7244         7244         0.193          0.469             0.329          0.317            0.372             0.479                0.339             0.325               0.381
+
+Picker: learned_label5
+CSV: /scratch/nuhgoyin/multiagent-runs/results_v5/picks_lgbm+rule_label5_tuned.csv
+Split: report (odd MD5 hash of scenario ID)
+Reported horizon: 5s
+
+Scored pairs: 7259
+Miss rate counts any of the six selected pairs as a hit.
+mAP uses global confidence ranking and stored trajectory-shape buckets.
+Soft mAP ignores duplicate correct picks; hard mAP counts them as false positives.
+horizon      pairs used    mAP pairs    joint miss    vehicle mAP    pedestrian mAP    cyclist mAP   type macro mAP  vehicle Soft mAP  pedestrian Soft mAP  cyclist Soft mAP type macro Soft mAP
+5s                 7221         7221         0.289          0.393             0.245          0.177            0.272             0.396                0.248             0.178               0.274
+
+Picker: learned_label8
+CSV: /scratch/nuhgoyin/multiagent-runs/results_v5/picks_lgbm+rule_label8_tuned.csv
+Split: report (odd MD5 hash of scenario ID)
+Reported horizon: 8s
+
+Scored pairs: 7259
+Miss rate counts any of the six selected pairs as a hit.
+mAP uses global confidence ranking and stored trajectory-shape buckets.
+Soft mAP ignores duplicate correct picks; hard mAP counts them as false positives.
+horizon      pairs used    mAP pairs    joint miss    vehicle mAP    pedestrian mAP    cyclist mAP   type macro mAP  vehicle Soft mAP  pedestrian Soft mAP  cyclist Soft mAP type macro Soft mAP
+8s                 6920         6920         0.373          0.319             0.125          0.115            0.186             0.321                0.126             0.115               0.187
