@@ -24,8 +24,6 @@ Baseline code: https://github.com/MKnoche/DONUT-NLL
 | Smoothness regularizer | `predictors/donut_nll.py` (`lambda_smooth`), `waymo_validation_metrics.py`, `compare_smoothness.py` | `SMOOTHNESS_EXPERIMENT.md`|
 | Joint prediction: learned pair picker and joint grader | `multi-agent/` | `multi-agent/README.md` |
 
-Each single-agent change is a patch file applied to the released code by the job scripts in `experiments/` on that branch.
-
 ## Dataset
 
 Waymo Open Motion Dataset (WOMD): https://waymo.com/open/
